@@ -12,13 +12,20 @@ categories = ["command-line-utilities", "development-tools"]
 include = [
   "/src/**",
   "/migrations/**",
+  "/migrations-sqlite/**",
   "/Cargo.toml",
   "/Cargo.lock",
   "/README.md",
   "/LICENSE",
 ]
 
+[features]
+default = ["postgres", "sqlite"]
+postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls-ring-webpki", "sqlx/chrono"]
+sqlite = ["dep:anyhow", "dep:sole-writer", "dep:sqlx", "sqlx/sqlite", "dep:time"]
+
 [dependencies]
+anyhow = { version = "1", optional = true }
 async-stream = "0.3"
 async-trait = "0.1"
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"] }
@@ -41,11 +48,13 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "macros", "chrono"] }
+sole-writer = { version = "0.4.0", default-features = false, features = ["sqlx-sqlite"], optional = true }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "migrate", "macros"], optional = true }
 tempfile = "3"
 thiserror = "2"
+time = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["full"] }
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 tower-http = { version = "0.7", features = [
   "compression-zstd",
   "decompression-zstd",
@@ -61,6 +70,7 @@ uuid = { version = "1", features = ["v4"] }
 zstd = "0.14"
 http-body-util = "0.1"
 rsa = "0.10"
+sole-writer = { version = "0.4.0", default-features = false, features = ["sqlx-sqlite", "test-support"] }
 tower = { version = "0.5", features = ["util"] }
 
 [profile.release]

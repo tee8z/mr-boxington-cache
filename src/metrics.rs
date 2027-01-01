@@ -5,7 +5,7 @@ use prometheus_client::{
 };
 use std::{sync::Arc, time::Duration, time::Instant};
 
-use crate::metadata::PoolStats;
+use crate::metadata::{PoolStats, StorageStats, SweepOutcome};
 
 type HistogramFamily = Family<OutcomeLabels, Histogram, fn() -> Histogram>;
 
@@ -30,9 +30,15 @@ struct OutcomeLabels {
     outcome: &'static str,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct TableLabels {
+    table: &'static str,
+}
+
 pub struct Metrics {
     registry: Registry,
     blob_hits: Counter,
+    blob_misses: Counter,
     blob_uploads: Counter,
     blob_pack_uploads: Counter,
     action_hits: Counter,
@@ -50,8 +56,21 @@ pub struct Metrics {
     pack_metadata_query_duration: HistogramFamily,
     pack_storage_gets: Family<OutcomeLabels, Counter>,
     pack_storage_get_duration: HistogramFamily,
+    storage_put_duration: HistogramFamily,
+    storage_get_duration: HistogramFamily,
     database_pool_connections: Family<StateLabels, Gauge>,
     database_pool_max_connections: Gauge,
+    sqlite_writer_queue_depth: Gauge,
+    sqlite_writer_queue_wait: Histogram,
+    sqlite_writer_transaction_duration: Histogram,
+    sqlite_writer_total_duration: Histogram,
+    sqlite_writer_transactions: Family<OutcomeLabels, Counter>,
+    sqlite_writer_failed_transactions: Counter,
+    sqlite_database_size_bytes: Gauge,
+    sqlite_wal_size_bytes: Gauge,
+    maintenance_runs: Family<OutcomeLabels, Counter>,
+    maintenance_duration: HistogramFamily,
+    maintenance_deleted_records: Family<TableLabels, Counter>,
 }
 
 impl Metrics {
@@ -71,6 +90,12 @@ impl Metrics {
             "blob_hits",
             "Blob reads served by single or packed transfers",
             blob_hits.clone(),
+        );
+        let blob_misses = Counter::default();
+        registry.register(
+            "blob_misses",
+            "Blob lookups that missed in metadata or object storage",
+            blob_misses.clone(),
         );
         let blob_uploads = Counter::default();
         registry.register(
@@ -175,6 +200,18 @@ impl Metrics {
             "Time to receive blob-store GET response headers for blob packs",
             pack_storage_get_duration.clone(),
         );
+        let storage_put_duration = histogram_family();
+        registry.register(
+            "storage_put_duration_seconds",
+            "Artifact upload duration to the configured object store",
+            storage_put_duration.clone(),
+        );
+        let storage_get_duration = histogram_family();
+        registry.register(
+            "storage_get_duration_seconds",
+            "Artifact download duration from the configured object store",
+            storage_get_duration.clone(),
+        );
         let database_pool_connections = Family::default();
         registry.register(
             "database_pool_connections",
@@ -188,9 +225,77 @@ impl Metrics {
             database_pool_max_connections.clone(),
         );
 
+        let sqlite_writer_queue_depth = Gauge::default();
+        registry.register(
+            "sqlite_writer_queue_depth",
+            "Admitted and in-flight writes in the SQLite sole-writer queue",
+            sqlite_writer_queue_depth.clone(),
+        );
+        let sqlite_writer_queue_wait = sqlite_duration_histogram();
+        registry.register(
+            "sqlite_writer_queue_wait_seconds",
+            "Time a SQLite write waited in the sole-writer queue before transaction execution",
+            sqlite_writer_queue_wait.clone(),
+        );
+        let sqlite_writer_transaction_duration = sqlite_duration_histogram();
+        registry.register(
+            "sqlite_writer_transaction_duration_seconds",
+            "SQLite sole-writer transaction execution and commit duration",
+            sqlite_writer_transaction_duration.clone(),
+        );
+        let sqlite_writer_total_duration = sqlite_duration_histogram();
+        registry.register(
+            "sqlite_writer_total_duration_seconds",
+            "End-to-end SQLite sole-writer write duration from admission through completion",
+            sqlite_writer_total_duration.clone(),
+        );
+        let sqlite_writer_transactions = Family::default();
+        registry.register(
+            "sqlite_writer_transactions",
+            "SQLite sole-writer write attempts by terminal outcome",
+            sqlite_writer_transactions.clone(),
+        );
+        let sqlite_writer_failed_transactions = Counter::default();
+        registry.register(
+            "sqlite_writer_failed_transactions",
+            "SQLite sole-writer transactions that rolled back, failed, were rejected, or lost their reply",
+            sqlite_writer_failed_transactions.clone(),
+        );
+        let sqlite_database_size_bytes = Gauge::default();
+        registry.register(
+            "sqlite_database_size_bytes",
+            "SQLite main database file size in bytes",
+            sqlite_database_size_bytes.clone(),
+        );
+        let sqlite_wal_size_bytes = Gauge::default();
+        registry.register(
+            "sqlite_wal_size_bytes",
+            "SQLite write-ahead log (WAL) file size in bytes",
+            sqlite_wal_size_bytes.clone(),
+        );
+        let maintenance_runs = Family::default();
+        registry.register(
+            "maintenance_runs",
+            "Scheduled online metadata cleanup runs by outcome",
+            maintenance_runs.clone(),
+        );
+        let maintenance_duration = histogram_family();
+        registry.register(
+            "maintenance_duration_seconds",
+            "Duration of scheduled online metadata cleanup runs",
+            maintenance_duration.clone(),
+        );
+        let maintenance_deleted_records = Family::default();
+        registry.register(
+            "maintenance_deleted_records",
+            "Metadata records deleted by scheduled online cleanup",
+            maintenance_deleted_records.clone(),
+        );
+
         Self {
             registry,
             blob_hits,
+            blob_misses,
             blob_uploads,
             blob_pack_uploads,
             action_batches,
@@ -208,8 +313,21 @@ impl Metrics {
             pack_metadata_query_duration,
             pack_storage_gets,
             pack_storage_get_duration,
+            storage_put_duration,
+            storage_get_duration,
             database_pool_connections,
             database_pool_max_connections,
+            sqlite_writer_queue_depth,
+            sqlite_writer_queue_wait,
+            sqlite_writer_transaction_duration,
+            sqlite_writer_total_duration,
+            sqlite_writer_transactions,
+            sqlite_writer_failed_transactions,
+            sqlite_database_size_bytes,
+            sqlite_wal_size_bytes,
+            maintenance_runs,
+            maintenance_duration,
+            maintenance_deleted_records,
         }
     }
 
@@ -232,12 +350,112 @@ impl Metrics {
         self.database_pool_max_connections.set(i64::from(stats.max));
     }
 
+    pub fn set_sqlite_storage(&self, stats: StorageStats) {
+        self.sqlite_database_size_bytes
+            .set(i64::try_from(stats.database_bytes).unwrap_or(i64::MAX));
+        self.sqlite_wal_size_bytes
+            .set(i64::try_from(stats.wal_bytes).unwrap_or(i64::MAX));
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub fn inc_sqlite_writer_queue_depth(&self) {
+        self.sqlite_writer_queue_depth.inc();
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub fn dec_sqlite_writer_queue_depth(&self) {
+        self.sqlite_writer_queue_depth.dec();
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub fn sqlite_writer_queue_depth(&self) -> i64 {
+        self.sqlite_writer_queue_depth.get()
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub fn observe_sqlite_writer_queue_wait(&self, duration: Duration) {
+        self.sqlite_writer_queue_wait
+            .observe(duration.as_secs_f64());
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub fn observe_sqlite_writer_transaction_duration(&self, duration: Duration) {
+        self.sqlite_writer_transaction_duration
+            .observe(duration.as_secs_f64());
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub fn observe_sqlite_writer_total_duration(&self, duration: Duration) {
+        self.sqlite_writer_total_duration
+            .observe(duration.as_secs_f64());
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub fn record_sqlite_writer_outcome(&self, outcome: &'static str, failed: bool) {
+        self.sqlite_writer_transactions
+            .get_or_create(&OutcomeLabels { outcome })
+            .inc();
+        if failed {
+            self.sqlite_writer_failed_transactions.inc();
+        }
+    }
+
+    pub fn record_maintenance_run(
+        &self,
+        outcome: &'static str,
+        duration: Duration,
+        swept: Option<SweepOutcome>,
+    ) {
+        let labels = OutcomeLabels { outcome };
+        self.maintenance_runs.get_or_create(&labels).inc();
+        self.maintenance_duration
+            .get_or_create(&labels)
+            .observe(duration.as_secs_f64());
+        if let Some(swept) = swept {
+            self.maintenance_deleted_records
+                .get_or_create(&TableLabels {
+                    table: "namespace_blobs",
+                })
+                .inc_by(swept.blobs);
+            self.maintenance_deleted_records
+                .get_or_create(&TableLabels {
+                    table: "action_results",
+                })
+                .inc_by(swept.action_results);
+            self.maintenance_deleted_records
+                .get_or_create(&TableLabels {
+                    table: "action_manifests",
+                })
+                .inc_by(swept.manifests);
+        }
+    }
+
     pub fn inc_blob_hit(&self) {
         self.blob_hits.inc();
     }
 
+    pub fn inc_blob_miss(&self) {
+        self.blob_misses.inc();
+    }
+
+    pub fn inc_blob_misses(&self, misses: u64) {
+        self.blob_misses.inc_by(misses);
+    }
+
     pub fn inc_blob_upload(&self) {
         self.blob_uploads.inc();
+    }
+
+    pub fn observe_storage_put(&self, outcome: &'static str, duration: Duration) {
+        self.storage_put_duration
+            .get_or_create(&OutcomeLabels { outcome })
+            .observe(duration.as_secs_f64());
+    }
+
+    pub fn observe_storage_get(&self, outcome: &'static str, duration: Duration) {
+        self.storage_get_duration
+            .get_or_create(&OutcomeLabels { outcome })
+            .observe(duration.as_secs_f64());
     }
 
     /// Record one batched lookup, and the results it did and did not find.
@@ -386,6 +604,13 @@ fn duration_histogram() -> Histogram {
     ])
 }
 
+fn sqlite_duration_histogram() -> Histogram {
+    Histogram::new([
+        0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5,
+        1.0, 2.5, 5.0, 10.0,
+    ])
+}
+
 fn histogram_family() -> HistogramFamily {
     Family::new_with_constructor(duration_histogram as fn() -> Histogram)
 }
@@ -408,5 +633,44 @@ mod tests {
         assert!(body.contains("mbx_cache_database_pool_connections{state=\"idle\"} 3"));
         assert!(body.contains("mbx_cache_database_pool_connections{state=\"in_use\"} 7"));
         assert!(body.contains("mbx_cache_database_pool_max_connections 32"));
+    }
+
+    #[test]
+    fn exposes_sqlite_and_maintenance_metrics() {
+        let metrics = Metrics::new();
+        metrics.set_sqlite_storage(StorageStats {
+            database_bytes: 4096,
+            wal_bytes: 8192,
+        });
+        metrics.record_maintenance_run(
+            "completed",
+            Duration::from_millis(25),
+            Some(SweepOutcome {
+                blobs: 4,
+                action_results: 2,
+                manifests: 1,
+            }),
+        );
+
+        let body = metrics.encode().unwrap();
+
+        assert!(body.contains("mbx_cache_sqlite_database_size_bytes 4096"));
+        assert!(body.contains("mbx_cache_sqlite_wal_size_bytes 8192"));
+        assert!(body.contains("mbx_cache_maintenance_runs_total{outcome=\"completed\"} 1"));
+        assert!(
+            body.contains(
+                "mbx_cache_maintenance_deleted_records_total{table=\"namespace_blobs\"} 4"
+            )
+        );
+        assert!(
+            body.contains(
+                "mbx_cache_maintenance_deleted_records_total{table=\"action_results\"} 2"
+            )
+        );
+        assert!(
+            body.contains(
+                "mbx_cache_maintenance_deleted_records_total{table=\"action_manifests\"} 1"
+            )
+        );
     }
 }

@@ -1,12 +1,25 @@
 mod memory;
+#[cfg(feature = "postgres")]
 mod postgres;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::Config;
+use crate::metrics::Metrics;
 use crate::model::{ActionResult, Digest, TaskActionManifest};
 use crate::storage::PutOutcome;
-use async_trait::async_trait;
 
 pub use memory::MemoryMetadata;
+#[cfg(feature = "postgres")]
 pub use postgres::PostgresMetadata;
+#[cfg(feature = "sqlite")]
+pub use sqlite::{SqliteMetadata, SqliteOptions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommitOutcome {
@@ -34,6 +47,13 @@ pub struct PoolStats {
     pub max: u32,
     pub open: u32,
     pub idle: usize,
+}
+
+/// File sizes of an embedded metadata store, read when metrics are scraped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageStats {
+    pub database_bytes: u64,
+    pub wal_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,23 +167,136 @@ pub trait MetadataStore: Send + Sync {
     async fn sweep(&self, _older_than_days: u32) -> jdx_err::Result<SweepOutcome> {
         Ok(SweepOutcome::default())
     }
+    /// Drop expired metadata in bounded transactions while serving live traffic.
+    async fn sweep_online(
+        &self,
+        older_than_days: u32,
+        _batch_size: usize,
+        _cancel: CancellationToken,
+    ) -> jdx_err::Result<SweepOutcome> {
+        self.sweep(older_than_days).await
+    }
     /// Stores without a connection pool have nothing to report.
     fn pool_stats(&self) -> Option<PoolStats> {
         None
     }
+    /// File-backed embedded stores report main DB and WAL sizes on scrape.
+    fn storage_stats(&self) -> Option<StorageStats> {
+        None
+    }
+    /// Gracefully drain pending writes and close connections before process exit.
+    async fn shutdown(&self) -> jdx_err::Result<()> {
+        Ok(())
+    }
 }
 
+/// Construct a metadata store from a database URL using default backend options.
+#[allow(dead_code)]
 pub async fn from_url(
     url: &str,
     max_connections: u32,
-    acquire_timeout: std::time::Duration,
-    max_lifetime: Option<std::time::Duration>,
-) -> jdx_err::Result<std::sync::Arc<dyn MetadataStore>> {
+    acquire_timeout: Duration,
+    max_lifetime: Option<Duration>,
+) -> jdx_err::Result<Arc<dyn MetadataStore>> {
+    from_url_with_metrics(
+        url,
+        max_connections,
+        acquire_timeout,
+        max_lifetime,
+        #[cfg(feature = "sqlite")]
+        SqliteOptions::default(),
+        Arc::new(Metrics::new()),
+    )
+    .await
+}
+
+/// Construct a metadata store from CLI/environment configuration and a shared metrics registry.
+pub async fn from_config(
+    config: &Config,
+    metrics: Arc<Metrics>,
+) -> jdx_err::Result<Arc<dyn MetadataStore>> {
+    from_url_with_metrics(
+        &config.database_url,
+        config.database_max_connections,
+        Duration::from_secs(config.database_acquire_timeout),
+        (config.database_max_lifetime > 0)
+            .then(|| Duration::from_secs(config.database_max_lifetime)),
+        #[cfg(feature = "sqlite")]
+        SqliteOptions {
+            writer_queue_capacity: config.sqlite_writer_queue_capacity as usize,
+            busy_timeout: Duration::from_secs(config.sqlite_busy_timeout),
+            queue_wait_timeout: Duration::from_secs(config.sqlite_queue_wait_timeout),
+            synchronous: config.sqlite_synchronous,
+        },
+        metrics,
+    )
+    .await
+}
+
+async fn from_url_with_metrics(
+    url: &str,
+    max_connections: u32,
+    acquire_timeout: Duration,
+    max_lifetime: Option<Duration>,
+    #[cfg(feature = "sqlite")] sqlite_options: SqliteOptions,
+    metrics: Arc<Metrics>,
+) -> jdx_err::Result<Arc<dyn MetadataStore>> {
+    let _ = (max_connections, acquire_timeout, max_lifetime, &metrics);
     if url == "memory://" {
-        Ok(std::sync::Arc::new(MemoryMetadata::default()))
-    } else {
-        Ok(std::sync::Arc::new(
-            PostgresMetadata::connect(url, max_connections, acquire_timeout, max_lifetime).await?,
-        ))
+        return Ok(Arc::new(MemoryMetadata::default()));
+    }
+    if url.starts_with("sqlite:") {
+        #[cfg(feature = "sqlite")]
+        {
+            return Ok(Arc::new(
+                SqliteMetadata::connect(url, max_connections, sqlite_options, metrics).await?,
+            ));
+        }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            return Err(jdx_err::err!(
+                "sqlite metadata backend is not enabled in this build (rebuild with --features sqlite)"
+            ));
+        }
+    }
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        #[cfg(feature = "postgres")]
+        {
+            return Ok(Arc::new(
+                PostgresMetadata::connect(url, max_connections, acquire_timeout, max_lifetime)
+                    .await?,
+            ));
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            return Err(jdx_err::err!(
+                "postgres metadata backend is not enabled in this build (rebuild with --features postgres)"
+            ));
+        }
+    }
+    Err(jdx_err::err!(
+        "unsupported database URL scheme; expected memory://, sqlite://..., or postgres://..."
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_unknown_database_url_without_falling_back_to_memory() {
+        let err = from_url("mysql://localhost/cache", 4, Duration::from_secs(5), None)
+            .await
+            .err()
+            .expect("unsupported URL must fail");
+        assert!(err.to_string().contains("unsupported database URL scheme"));
+    }
+
+    #[tokio::test]
+    async fn accepts_memory_database_url() {
+        let store = from_url("memory://", 4, Duration::from_secs(5), None)
+            .await
+            .expect("memory:// should succeed");
+        assert!(store.pool_stats().is_none());
     }
 }

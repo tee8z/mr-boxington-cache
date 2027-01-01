@@ -1,4 +1,8 @@
 replicaCount: 2
+# Deployment update strategy. When config.databaseUrl uses sqlite:, the template
+# forces Recreate and requires replicaCount=1 so two pods never open the same
+# SQLite WAL volume concurrently.
+strategy: {}
 image:
   repository: ghcr.io/jdx/mbx-cache
   tag: latest
@@ -21,6 +25,14 @@ config:
   databaseAcquireTimeout: 30
   # Seconds after which a database connection is replaced; 0 keeps it open.
   databaseMaxLifetime: 1800
+  # SQLite sole-writer and online maintenance tuning (optional).
+  sqliteWriterQueueCapacity: ""
+  sqliteBusyTimeout: ""
+  sqliteQueueWaitTimeout: ""
+  sqliteSynchronous: ""
+  maintenanceIntervalSeconds: ""
+  maintenanceRetentionDays: ""
+  maintenanceBatchSize: ""
   azureAccount: ""
   azureContainer: ""
   azurePrefix: v1
@@ -58,6 +70,16 @@ podSecurityContext:
   runAsUser: 65532
   runAsGroup: 65532
   seccompProfile: {type: RuntimeDefault}
+# Persistent block volume for SQLite metadata (e.g. AWS EBS gp3 ReadWriteOnce).
+# Never mount SQLite WAL databases on shared network filesystems (NFS/EFS).
+persistence:
+  enabled: false
+  existingClaim: ""
+  mountPath: /var/lib/mbx-cache
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 10Gi
 extraEnv: []
 envFrom: []
 nodeSelector: {}

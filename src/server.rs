@@ -71,6 +71,7 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[allow(dead_code)]
     pub fn new(
         blobs: Arc<dyn BlobStore>,
         metadata: Arc<dyn MetadataStore>,
@@ -79,11 +80,35 @@ impl AppState {
         pack_store_concurrency: usize,
         max_spool_bytes: u64,
     ) -> Self {
+        Self::with_metrics(
+            blobs,
+            metadata,
+            auth,
+            max_blob_bytes,
+            pack_store_concurrency,
+            max_spool_bytes,
+            Arc::new(Metrics::new()),
+        )
+    }
+
+    pub fn with_metrics(
+        blobs: Arc<dyn BlobStore>,
+        metadata: Arc<dyn MetadataStore>,
+        auth: Authorizer,
+        max_blob_bytes: u64,
+        pack_store_concurrency: usize,
+        max_spool_bytes: u64,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         let access = Arc::new(PendingAccess {
             metadata: metadata.clone(),
             pending: Mutex::default(),
         });
         tokio::spawn(flush_access(Arc::downgrade(&access)));
+        let blobs: Arc<dyn BlobStore> = Arc::new(InstrumentedBlobStore {
+            inner: blobs,
+            metrics: metrics.clone(),
+        });
         Self {
             blobs,
             metadata,
@@ -91,8 +116,79 @@ impl AppState {
             max_blob_bytes,
             pack_store_concurrency,
             spool: SpoolBudget::new(max_spool_bytes),
-            metrics: Arc::new(Metrics::new()),
+            metrics,
             access,
+        }
+    }
+
+    pub async fn flush_access(&self) {
+        self.access.flush().await;
+    }
+}
+
+/// Times artifact uploads and downloads at the `BlobStore` boundary without
+/// adding overhead to any specific storage backend.
+struct InstrumentedBlobStore {
+    inner: Arc<dyn BlobStore>,
+    metrics: Arc<Metrics>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for InstrumentedBlobStore {
+    async fn get(&self, digest: &Digest) -> jdx_err::Result<Option<crate::storage::Blob>> {
+        let started = Instant::now();
+        match self.inner.get(digest).await {
+            Ok(Some(mut blob)) => {
+                let metrics = self.metrics.clone();
+                let stream = async_stream::stream! {
+                    let mut failed = false;
+                    while let Some(chunk) = blob.stream.next().await {
+                        if chunk.is_err() {
+                            failed = true;
+                        }
+                        yield chunk;
+                    }
+                    metrics.observe_storage_get(
+                        if failed { "error" } else { "hit" },
+                        started.elapsed(),
+                    );
+                };
+                Ok(Some(crate::storage::Blob {
+                    size: blob.size,
+                    stream: Box::pin(stream),
+                }))
+            }
+            Ok(None) => {
+                self.metrics
+                    .observe_storage_get("missing", started.elapsed());
+                Ok(None)
+            }
+            Err(error) => {
+                self.metrics.observe_storage_get("error", started.elapsed());
+                Err(error)
+            }
+        }
+    }
+
+    async fn contains(&self, digest: &Digest) -> jdx_err::Result<bool> {
+        self.inner.contains(digest).await
+    }
+
+    async fn put(&self, digest: &Digest, source: &std::path::Path) -> jdx_err::Result<PutOutcome> {
+        let started = Instant::now();
+        match self.inner.put(digest, source).await {
+            Ok(outcome) => {
+                let label = match outcome {
+                    PutOutcome::Created => "created",
+                    PutOutcome::AlreadyExists => "existing",
+                };
+                self.metrics.observe_storage_put(label, started.elapsed());
+                Ok(outcome)
+            }
+            Err(error) => {
+                self.metrics.observe_storage_put("error", started.elapsed());
+                Err(error)
+            }
         }
     }
 }
@@ -333,6 +429,7 @@ async fn get_blob(
         .await
         .map_err(ApiError::internal)?
     {
+        state.metrics.inc_blob_miss();
         return Err(ApiError::not_found("blob not found"));
     }
     state
@@ -340,6 +437,7 @@ async fn get_blob(
         .record(&namespace, std::slice::from_ref(&digest));
     let Some(blob) = state.blobs.get(&digest).await.map_err(ApiError::internal)? else {
         forget_missing_blob(state.metadata.as_ref(), &namespace, &digest).await;
+        state.metrics.inc_blob_miss();
         return Err(ApiError::not_found("blob not found"));
     };
     state.metrics.inc_blob_hit();
@@ -819,6 +917,9 @@ async fn pack_blobs(
     };
     state.access.record(&namespace, &visible);
     let missing_blobs = requested.len().saturating_sub(visible.len()) as u64;
+    if missing_blobs > 0 {
+        state.metrics.inc_blob_misses(missing_blobs);
+    }
     let mut pack_guard = state.metrics.start_pack(
         request_started,
         requested.len() as u64,
@@ -1663,6 +1764,9 @@ async fn metrics(State(state): State<AppState>) -> Result<Response, ApiError> {
     if let Some(stats) = state.metadata.pool_stats() {
         state.metrics.set_database_pool(stats);
     }
+    if let Some(storage) = state.metadata.storage_stats() {
+        state.metrics.set_sqlite_storage(storage);
+    }
     let body = state.metrics.encode().map_err(ApiError::internal)?;
     Response::builder()
         .status(StatusCode::OK)
@@ -1805,22 +1909,62 @@ impl ApiError {
     }
     pub fn internal(error: impl std::fmt::Display + 'static) -> Self {
         // Every metadata failure arrives here, so this is the one place that
-        // can tell a full connection pool, which clears on its own, from a
-        // fault. Callers pass whatever error they hold, hence the downcast.
+        // can tell a full connection pool or saturated sole-writer queue, which
+        // clears on its own, from a fault. Callers pass whatever error they
+        // hold, hence the downcast.
         let any = &error as &dyn std::any::Any;
-        let pool_timed_out = matches!(
-            any.downcast_ref::<jdx_err::Error>()
+        #[cfg(any(feature = "postgres", feature = "sqlite"))]
+        {
+            let sqlx_err = any
+                .downcast_ref::<jdx_err::Error>()
                 .and_then(|error| error.downcast_ref::<sqlx::Error>())
-                .or_else(|| any.downcast_ref::<sqlx::Error>()),
-            Some(sqlx::Error::PoolTimedOut)
-        );
-        if pool_timed_out {
-            tracing::warn!(%error, "request failed: database pool exhausted");
-            return Self::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "database busy, retry later",
-            );
+                .or_else(|| any.downcast_ref::<sqlx::Error>());
+            if matches!(sqlx_err, Some(sqlx::Error::PoolTimedOut)) {
+                tracing::warn!(%error, "request failed: database pool exhausted");
+                return Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "database busy, retry later",
+                );
+            }
+            #[cfg(feature = "sqlite")]
+            {
+                if sqlx_err.is_some_and(sole_writer::is_sqlite_busy) {
+                    tracing::warn!(%error, "request failed: sqlite busy");
+                    return Self::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "database busy, retry later",
+                    );
+                }
+                let write_err = any
+                    .downcast_ref::<jdx_err::Error>()
+                    .and_then(|error| error.downcast_ref::<sole_writer::WriteError>())
+                    .or_else(|| any.downcast_ref::<sole_writer::WriteError>());
+                if let Some(write_err) = write_err {
+                    match write_err {
+                        sole_writer::WriteError::Unavailable
+                        | sole_writer::WriteError::OutcomeUnknown => {
+                            tracing::warn!(%error, "request failed: sqlite writer queue saturated");
+                            return Self::new(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "database writer busy, retry later",
+                            );
+                        }
+                        sole_writer::WriteError::Database(db_err)
+                            if sole_writer::is_sqlite_busy(db_err) =>
+                        {
+                            tracing::warn!(%error, "request failed: sqlite busy");
+                            return Self::new(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "database busy, retry later",
+                            );
+                        }
+                        sole_writer::WriteError::Database(_)
+                        | sole_writer::WriteError::Invariant(_) => {}
+                    }
+                }
+            }
         }
+        let _ = any;
         tracing::error!(%error, "request failed");
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
     }
@@ -3959,6 +4103,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
     #[test]
     fn answers_an_exhausted_database_pool_as_unavailable() {
         for error in [
@@ -3971,6 +4116,29 @@ mod tests {
         }
         let response =
             ApiError::internal(jdx_err::Error::from(sqlx::Error::RowNotFound)).into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!response.headers().contains_key(header::RETRY_AFTER));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn answers_saturated_sqlite_writer_as_unavailable() {
+        for error in [
+            ApiError::internal(jdx_err::Error::from(sole_writer::WriteError::Unavailable)),
+            ApiError::internal(sole_writer::WriteError::Unavailable),
+            ApiError::internal(jdx_err::Error::from(
+                sole_writer::WriteError::OutcomeUnknown,
+            )),
+            ApiError::internal(sole_writer::WriteError::OutcomeUnknown),
+        ] {
+            let response = error.into_response();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        }
+        let response = ApiError::internal(jdx_err::Error::from(
+            sole_writer::WriteError::Invariant("broken"),
+        ))
+        .into_response();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(!response.headers().contains_key(header::RETRY_AFTER));
     }

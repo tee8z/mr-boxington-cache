@@ -1,9 +1,19 @@
+{{- $isSqlite := hasPrefix "sqlite:" (toString .Values.config.databaseUrl) }}
+{{- if and $isSqlite (gt (int .Values.replicaCount) 1) }}
+{{- fail "SQLite metadata requires replicaCount=1 so overlapping pods never write to the same WAL database" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Release.Name }}-mbx-cache
 spec:
   replicas: {{ .Values.replicaCount }}
+  {{- if or $isSqlite .Values.persistence.enabled }}
+  strategy:
+    type: Recreate
+  {{- else if .Values.strategy }}
+  strategy: {{- toYaml .Values.strategy | nindent 4 }}
+  {{- end }}
   selector:
     matchLabels: {app.kubernetes.io/name: mbx-cache, app.kubernetes.io/instance: {{ .Release.Name }}}
   template:
@@ -30,6 +40,27 @@ spec:
             - {name: MBX_CACHE_DATABASE_MAX_CONNECTIONS, value: {{ .Values.config.databaseMaxConnections | quote }}}
             - {name: MBX_CACHE_DATABASE_ACQUIRE_TIMEOUT, value: {{ .Values.config.databaseAcquireTimeout | quote }}}
             - {name: MBX_CACHE_DATABASE_MAX_LIFETIME, value: {{ .Values.config.databaseMaxLifetime | quote }}}
+            {{- with .Values.config.sqliteWriterQueueCapacity }}
+            - {name: MBX_CACHE_SQLITE_WRITER_QUEUE_CAPACITY, value: {{ . | quote }}}
+            {{- end }}
+            {{- with .Values.config.sqliteBusyTimeout }}
+            - {name: MBX_CACHE_SQLITE_BUSY_TIMEOUT, value: {{ . | quote }}}
+            {{- end }}
+            {{- with .Values.config.sqliteQueueWaitTimeout }}
+            - {name: MBX_CACHE_SQLITE_QUEUE_WAIT_TIMEOUT, value: {{ . | quote }}}
+            {{- end }}
+            {{- with .Values.config.sqliteSynchronous }}
+            - {name: MBX_CACHE_SQLITE_SYNCHRONOUS, value: {{ . | quote }}}
+            {{- end }}
+            {{- with .Values.config.maintenanceIntervalSeconds }}
+            - {name: MBX_CACHE_MAINTENANCE_INTERVAL_SECONDS, value: {{ . | quote }}}
+            {{- end }}
+            {{- with .Values.config.maintenanceRetentionDays }}
+            - {name: MBX_CACHE_MAINTENANCE_RETENTION_DAYS, value: {{ . | quote }}}
+            {{- end }}
+            {{- with .Values.config.maintenanceBatchSize }}
+            - {name: MBX_CACHE_MAINTENANCE_BATCH_SIZE, value: {{ . | quote }}}
+            {{- end }}
             {{- if eq .Values.config.storage "azure" }}
             - {name: MBX_CACHE_AZURE_ACCOUNT, value: {{ required "config.azureAccount is required for Azure storage" .Values.config.azureAccount | quote }}}
             - {name: MBX_CACHE_AZURE_CONTAINER, value: {{ required "config.azureContainer is required for Azure storage" .Values.config.azureContainer | quote }}}
@@ -71,10 +102,18 @@ spec:
           resources: {{ toYaml .Values.resources | nindent 12 }}
           volumeMounts:
             - {name: tmp, mountPath: /tmp}
+            {{- if .Values.persistence.enabled }}
+            - {name: metadata, mountPath: {{ .Values.persistence.mountPath | quote }}}
+            {{- end }}
             {{- if .Values.tls.secretName }}
             - {name: tls, mountPath: /etc/mbx-cache/tls, readOnly: true}
             {{- end }}
       volumes:
+        {{- if .Values.persistence.enabled }}
+        - name: metadata
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim | default (printf "%s-mbx-cache-metadata" .Release.Name) | quote }}
+        {{- end }}
         {{- with .Values.tls.secretName }}
         - name: tls
           secret: {secretName: {{ . | quote }}}

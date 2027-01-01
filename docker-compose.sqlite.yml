@@ -1,0 +1,80 @@
+# Local SQLite + S3-compatible (RustFS) development stack for mbx-cache.
+#
+# Quick start:
+#   cp .env.sqlite.example .env.sqlite
+#   # Edit .env.sqlite with your local credentials/tokens
+#   docker compose -f docker-compose.sqlite.yml --env-file .env.sqlite up --build
+#
+# Keep real credentials in .env.sqlite (gitignored), never in source control.
+
+services:
+  cache:
+    build:
+      context: .
+      args:
+        CARGO_FEATURES: sqlite
+    environment:
+      MBX_CACHE_LISTEN: 0.0.0.0:8080
+      MBX_CACHE_DATABASE_URL: sqlite:///var/lib/mbx-cache/metadata.sqlite3
+      MBX_CACHE_DATABASE_MAX_CONNECTIONS: ${MBX_CACHE_DATABASE_MAX_CONNECTIONS:-16}
+      MBX_CACHE_SQLITE_WRITER_QUEUE_CAPACITY: ${MBX_CACHE_SQLITE_WRITER_QUEUE_CAPACITY:-256}
+      MBX_CACHE_SQLITE_BUSY_TIMEOUT: ${MBX_CACHE_SQLITE_BUSY_TIMEOUT:-5}
+      MBX_CACHE_SQLITE_QUEUE_WAIT_TIMEOUT: ${MBX_CACHE_SQLITE_QUEUE_WAIT_TIMEOUT:-15}
+      MBX_CACHE_SQLITE_SYNCHRONOUS: ${MBX_CACHE_SQLITE_SYNCHRONOUS:-normal}
+      MBX_CACHE_MAINTENANCE_INTERVAL_SECONDS: ${MBX_CACHE_MAINTENANCE_INTERVAL_SECONDS:-3600}
+      MBX_CACHE_MAINTENANCE_RETENTION_DAYS: ${MBX_CACHE_MAINTENANCE_RETENTION_DAYS:-35}
+      MBX_CACHE_MAINTENANCE_BATCH_SIZE: ${MBX_CACHE_MAINTENANCE_BATCH_SIZE:-1000}
+      MBX_CACHE_STORAGE: s3
+      MBX_CACHE_S3_BUCKET: ${MBX_CACHE_S3_BUCKET:-mbx-lab-cache}
+      MBX_CACHE_S3_PREFIX: ${MBX_CACHE_S3_PREFIX:-mbx-lab/v1}
+      MBX_CACHE_S3_REGION: ${MBX_CACHE_S3_REGION:-us-east-1}
+      MBX_CACHE_S3_ENDPOINT: http://s3:9000
+      MBX_CACHE_S3_PATH_STYLE: "true"
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in .env.sqlite}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in .env.sqlite}
+      MBX_CACHE_TOKENS_JSON: ${MBX_CACHE_TOKENS_JSON:?set MBX_CACHE_TOKENS_JSON in .env.sqlite}
+    ports:
+      - "${MBX_CACHE_PORT:-8080}:8080"
+    volumes:
+      - sqlite-metadata:/var/lib/mbx-cache
+    depends_on:
+      create-bucket:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/mbx-cache", "--healthcheck-url", "http://127.0.0.1:8080/v1/status"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 3s
+
+  s3:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in .env.sqlite}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in .env.sqlite}
+      RUSTFS_CONSOLE_ENABLE: "true"
+    volumes:
+      - s3-objects:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health >/dev/null || exit 1"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+
+  create-bucket:
+    image: amazon/aws-cli:latest
+    depends_on:
+      s3:
+        condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY:?set S3_ACCESS_KEY in .env.sqlite}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_KEY:?set S3_SECRET_KEY in .env.sqlite}
+      AWS_DEFAULT_REGION: ${MBX_CACHE_S3_REGION:-us-east-1}
+      MBX_CACHE_S3_BUCKET: ${MBX_CACHE_S3_BUCKET:-mbx-lab-cache}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - 'aws --endpoint-url http://s3:9000 s3api head-bucket --bucket "$$MBX_CACHE_S3_BUCKET" 2>/dev/null || aws --endpoint-url http://s3:9000 s3api create-bucket --bucket "$$MBX_CACHE_S3_BUCKET"'
+
+volumes:
+  sqlite-metadata: {}
+  s3-objects: {}

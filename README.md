@@ -26,7 +26,7 @@ this README carries the implementation and operations detail beyond it.
 - Filesystem storage for a single-node installation
 - S3-compatible storage for production, including MinIO
 - Azure Blob Storage with managed-identity authentication
-- In-memory metadata for development or PostgreSQL for durable, horizontally scalable deployments
+- In-memory metadata for development, SQLite (`sole-writer`) for single-node persistent deployments, or PostgreSQL for horizontally scalable deployments
 - Static and OIDC bearer authorization with per-namespace read/write grants
 - Recursive output-tree validation before an action result becomes visible
 - Typed action and client-metadata validation with kind negotiation
@@ -88,10 +88,20 @@ Every option has a matching environment variable and CLI flag. Run `mbx-cache --
 | `MBX_CACHE_TLS_KEY` | unset | Path to the PEM private key file for `MBX_CACHE_TLS_CERT`, such as `/etc/mbx-cache/tls/tls.key` |
 | `MBX_CACHE_STORAGE` | `filesystem` | `filesystem`, `s3`, `azure`, or `gcs` |
 | `MBX_CACHE_DATA_DIR` | `/var/lib/mbx-cache` | Filesystem blob root |
-| `MBX_CACHE_DATABASE_URL` | `memory://` | PostgreSQL URL or development memory store |
-| `MBX_CACHE_DATABASE_MAX_CONNECTIONS` | `32` | Maximum concurrent PostgreSQL metadata connections |
+| `MBX_CACHE_DATABASE_URL` | `memory://` | PostgreSQL URL, SQLite URL (`sqlite:///path/metadata.sqlite3`), or `memory://` |
+| `MBX_CACHE_DATABASE_MAX_CONNECTIONS` | `32` | Maximum concurrent PostgreSQL or SQLite read connections |
 | `MBX_CACHE_DATABASE_ACQUIRE_TIMEOUT` | `30` | Seconds a request waits for a free PostgreSQL connection before it fails |
 | `MBX_CACHE_DATABASE_MAX_LIFETIME` | `1800` | Seconds after which a PostgreSQL connection is closed and replaced; `0` keeps it open |
+| `MBX_CACHE_SQLITE_WRITER_QUEUE_CAPACITY` | `256` | Bounded FIFO queue capacity for SQLite `sole-writer` mutations |
+| `MBX_CACHE_SQLITE_BUSY_TIMEOUT` | `5` | SQLite busy timeout in seconds |
+| `MBX_CACHE_SQLITE_QUEUE_WAIT_TIMEOUT` | `15` | Seconds a write waits in the SQLite writer queue before returning `503` |
+| `MBX_CACHE_SQLITE_SYNCHRONOUS` | `normal` | SQLite WAL durability (`normal` or `full`) |
+| `MBX_CACHE_MAINTENANCE_INTERVAL_SECONDS` | `0` | Scheduled online cleanup interval in seconds (`0` disables) |
+| `MBX_CACHE_MAINTENANCE_RETENTION_DAYS` | `35` | Retention window in days for scheduled online cleanup |
+| `MBX_CACHE_MAINTENANCE_BATCH_SIZE` | `1000` | Rows deleted per bounded transaction during online cleanup |
+| `MBX_CACHE_READ_ONLY` | `false` | Start in read-only mode (reject writes with `503` before touching storage; SQLite skips `.lock`) |
+| `MBX_CACHE_ADMIN_LISTEN` | — | Optional loopback-only HTTP admin listener (`GET /status`, `POST /read-only`, `POST /drain`) for zero-downtime upgrades |
+| `MBX_CACHE_TRIGGER_READ_ONLY_URL` | — | One-shot `POST` helper for distroless `preStop` hooks / upgrade scripts |
 | `MBX_CACHE_AZURE_ACCOUNT` | — | Required Azure Storage account name |
 | `MBX_CACHE_AZURE_CONTAINER` | — | Required Azure Blob container name |
 | `MBX_CACHE_AZURE_PREFIX` | `v1` | Azure object-key prefix |
@@ -249,6 +259,12 @@ Treat the output as a secret even though it is short-lived. Set the audience in 
 ## Deployment
 
 - `docker-compose.yml` runs a local development stack with PostgreSQL and MinIO.
+- `docker-compose.sqlite.yml` runs a single-node local development stack with
+  SQLite (`sole-writer`) and RustFS S3-compatible object storage. See
+  [`docs/sqlite.md`](docs/sqlite.md) for SQLite configuration, maintenance,
+  recovery, known limitations, and rebase instructions, and
+  [`docs/benchmarks.md`](docs/benchmarks.md) for measured SQLite vs. PostgreSQL
+  benchmark results.
 - `charts/mbx-cache` runs a horizontally scalable Kubernetes deployment. It can
   read the database URL from a Secret (`config.databaseUrlSecretRef`), pin the
   image by digest, and take `extraEnv`, `envFrom`, ServiceAccount and Service

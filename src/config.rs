@@ -2,12 +2,23 @@ use clap::{Parser, ValueEnum};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum StorageKind {
     Azure,
     Filesystem,
     Gcs,
     S3,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum SqliteSynchronousMode {
+    /// WAL crash-safe without per-commit fsync; recommended for reconstructible
+    /// build-cache metadata to sustain high concurrent CI write throughput.
+    #[default]
+    Normal,
+    /// Strict per-commit fsync durability (significantly lower write throughput
+    /// on EBS/ext4 under concurrent CI load).
+    Full,
 }
 
 #[derive(Debug, Parser)]
@@ -39,7 +50,7 @@ pub struct Config {
     #[arg(long, env = "MBX_CACHE_DATABASE_URL", default_value = "memory://")]
     pub database_url: String,
 
-    /// Maximum concurrent PostgreSQL connections used for metadata requests.
+    /// Maximum concurrent database read connections used for metadata requests.
     #[arg(
         long,
         env = "MBX_CACHE_DATABASE_MAX_CONNECTIONS",
@@ -63,6 +74,70 @@ pub struct Config {
     #[arg(long, env = "MBX_CACHE_DATABASE_MAX_LIFETIME", default_value_t = 1800)]
     pub database_max_lifetime: u64,
 
+    /// Maximum pending write operations queued for the SQLite sole-writer.
+    #[arg(
+        long,
+        env = "MBX_CACHE_SQLITE_WRITER_QUEUE_CAPACITY",
+        default_value_t = 256,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub sqlite_writer_queue_capacity: u32,
+
+    /// SQLite busy timeout in seconds for waiting on database locks.
+    #[arg(
+        long,
+        env = "MBX_CACHE_SQLITE_BUSY_TIMEOUT",
+        default_value_t = 5,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub sqlite_busy_timeout: u64,
+
+    /// Maximum seconds a write waits in the SQLite sole-writer queue before
+    /// returning an unavailable/unknown-outcome error to the caller.
+    #[arg(
+        long,
+        env = "MBX_CACHE_SQLITE_QUEUE_WAIT_TIMEOUT",
+        default_value_t = 15,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub sqlite_queue_wait_timeout: u64,
+
+    /// SQLite WAL synchronous durability level (`normal` or `full`).
+    #[arg(
+        long,
+        env = "MBX_CACHE_SQLITE_SYNCHRONOUS",
+        value_enum,
+        default_value = "normal"
+    )]
+    pub sqlite_synchronous: SqliteSynchronousMode,
+
+    /// Perform an HTTP GET health check against the given URL and exit 0 on
+    /// HTTP 2xx (useful for distroless container health checks).
+    #[arg(long)]
+    pub healthcheck_url: Option<String>,
+
+    /// Perform an HTTP POST against a running server's loopback admin endpoint
+    /// (for example `http://127.0.0.1:8081/read-only`) to drain writes,
+    /// checkpoint SQLite WAL, and release the writer lock while keeping cache
+    /// reads online. Exits 0 on HTTP 2xx (useful for distroless Kubernetes
+    /// `preStop` hooks and zero-downtime upgrade scripts).
+    #[arg(long, env = "MBX_CACHE_TRIGGER_READ_ONLY_URL")]
+    pub trigger_read_only_url: Option<String>,
+
+    /// Start in read-only mode: continue serving cache reads, reject write
+    /// endpoints with HTTP 503 + Retry-After before touching object storage,
+    /// disable online maintenance and access-time writes, and open SQLite
+    /// strictly read-only without acquiring the exclusive `.lock` sidecar.
+    #[arg(long, env = "MBX_CACHE_READ_ONLY", default_value_t = false)]
+    pub read_only: bool,
+
+    /// Optional loopback-only HTTP admin listener (for example
+    /// `127.0.0.1:8081`) exposing `GET /status` and `POST /read-only` (alias
+    /// `POST /drain`) for zero-downtime upgrades. Non-loopback bind addresses
+    /// are rejected at startup.
+    #[arg(long, env = "MBX_CACHE_ADMIN_LISTEN")]
+    pub admin_listen: Option<SocketAddr>,
+
     /// Sweep metadata older than this many days, then exit without serving.
     ///
     /// Object storage expires blobs through a lifecycle rule, which leaves
@@ -71,6 +146,33 @@ pub struct Config {
     /// that still exist and costs needless recompiles.
     #[arg(long, env = "MBX_CACHE_SWEEP_METADATA_OLDER_THAN_DAYS")]
     pub sweep_metadata_older_than_days: Option<u32>,
+
+    /// Run scheduled online metadata cleanup every N seconds while serving.
+    /// 0 disables scheduled online cleanup.
+    #[arg(
+        long,
+        env = "MBX_CACHE_MAINTENANCE_INTERVAL_SECONDS",
+        default_value_t = 0
+    )]
+    pub maintenance_interval_seconds: u64,
+
+    /// Retention window in days used by scheduled online metadata cleanup.
+    #[arg(
+        long,
+        env = "MBX_CACHE_MAINTENANCE_RETENTION_DAYS",
+        default_value_t = 35,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub maintenance_retention_days: u32,
+
+    /// Maximum rows deleted per transaction during scheduled online cleanup.
+    #[arg(
+        long,
+        env = "MBX_CACHE_MAINTENANCE_BATCH_SIZE",
+        default_value_t = 1000,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub maintenance_batch_size: u32,
 
     #[arg(long, env = "MBX_CACHE_AZURE_ACCOUNT")]
     pub azure_account: Option<String>,
@@ -176,5 +278,40 @@ mod tests {
     #[test]
     fn rejects_a_zero_pack_store_concurrency() {
         assert!(Config::try_parse_from(["mbx-cache", "--pack-store-concurrency", "0"]).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_sqlite_and_maintenance_bounds() {
+        assert!(
+            Config::try_parse_from(["mbx-cache", "--sqlite-writer-queue-capacity", "0"]).is_err()
+        );
+        assert!(Config::try_parse_from(["mbx-cache", "--sqlite-busy-timeout", "0"]).is_err());
+        assert!(Config::try_parse_from(["mbx-cache", "--sqlite-queue-wait-timeout", "0"]).is_err());
+        assert!(
+            Config::try_parse_from(["mbx-cache", "--maintenance-retention-days", "0"]).is_err()
+        );
+        assert!(Config::try_parse_from(["mbx-cache", "--maintenance-batch-size", "0"]).is_err());
+    }
+
+    #[test]
+    fn parses_read_only_and_admin_cutover_flags() {
+        let config = Config::try_parse_from([
+            "mbx-cache",
+            "--read-only",
+            "--admin-listen",
+            "127.0.0.1:8081",
+            "--trigger-read-only-url",
+            "http://127.0.0.1:8081/read-only",
+        ])
+        .unwrap();
+        assert!(config.read_only);
+        assert_eq!(
+            config.admin_listen,
+            Some("127.0.0.1:8081".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(
+            config.trigger_read_only_url.as_deref(),
+            Some("http://127.0.0.1:8081/read-only")
+        );
     }
 }

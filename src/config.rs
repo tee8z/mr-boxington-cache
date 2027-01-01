@@ -116,6 +116,28 @@ pub struct Config {
     #[arg(long)]
     pub healthcheck_url: Option<String>,
 
+    /// Perform an HTTP POST against a running server's loopback admin endpoint
+    /// (for example `http://127.0.0.1:8081/read-only`) to drain writes,
+    /// checkpoint SQLite WAL, and release the writer lock while keeping cache
+    /// reads online. Exits 0 on HTTP 2xx (useful for distroless Kubernetes
+    /// `preStop` hooks and zero-downtime upgrade scripts).
+    #[arg(long, env = "MBX_CACHE_TRIGGER_READ_ONLY_URL")]
+    pub trigger_read_only_url: Option<String>,
+
+    /// Start in read-only mode: continue serving cache reads, reject write
+    /// endpoints with HTTP 503 + Retry-After before touching object storage,
+    /// disable online maintenance and access-time writes, and open SQLite
+    /// strictly read-only without acquiring the exclusive `.lock` sidecar.
+    #[arg(long, env = "MBX_CACHE_READ_ONLY", default_value_t = false)]
+    pub read_only: bool,
+
+    /// Optional loopback-only HTTP admin listener (for example
+    /// `127.0.0.1:8081`) exposing `GET /status` and `POST /read-only` (alias
+    /// `POST /drain`) for zero-downtime upgrades. Non-loopback bind addresses
+    /// are rejected at startup.
+    #[arg(long, env = "MBX_CACHE_ADMIN_LISTEN")]
+    pub admin_listen: Option<SocketAddr>,
+
     /// Sweep metadata older than this many days, then exit without serving.
     ///
     /// Object storage expires blobs through a lifecycle rule, which leaves
@@ -269,5 +291,27 @@ mod tests {
             Config::try_parse_from(["mbx-cache", "--maintenance-retention-days", "0"]).is_err()
         );
         assert!(Config::try_parse_from(["mbx-cache", "--maintenance-batch-size", "0"]).is_err());
+    }
+
+    #[test]
+    fn parses_read_only_and_admin_cutover_flags() {
+        let config = Config::try_parse_from([
+            "mbx-cache",
+            "--read-only",
+            "--admin-listen",
+            "127.0.0.1:8081",
+            "--trigger-read-only-url",
+            "http://127.0.0.1:8081/read-only",
+        ])
+        .unwrap();
+        assert!(config.read_only);
+        assert_eq!(
+            config.admin_listen,
+            Some("127.0.0.1:8081".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(
+            config.trigger_read_only_url.as_deref(),
+            Some("http://127.0.0.1:8081/read-only")
+        );
     }
 }

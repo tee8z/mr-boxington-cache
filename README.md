@@ -99,6 +99,9 @@ Every option has a matching environment variable and CLI flag. Run `mbx-cache --
 | `MBX_CACHE_MAINTENANCE_INTERVAL_SECONDS` | `0` | Scheduled online cleanup interval in seconds (`0` disables) |
 | `MBX_CACHE_MAINTENANCE_RETENTION_DAYS` | `35` | Retention window in days for scheduled online cleanup |
 | `MBX_CACHE_MAINTENANCE_BATCH_SIZE` | `1000` | Rows deleted per bounded transaction during online cleanup |
+| `MBX_CACHE_READ_ONLY` | `false` | Start in read-only mode (reject writes with `503` before touching storage; SQLite skips `.lock`) |
+| `MBX_CACHE_ADMIN_LISTEN` | — | Optional loopback-only HTTP admin listener (`GET /status`, `POST /read-only`, `POST /drain`) for zero-downtime upgrades |
+| `MBX_CACHE_TRIGGER_READ_ONLY_URL` | — | One-shot `POST` helper for distroless `preStop` hooks / upgrade scripts |
 | `MBX_CACHE_AZURE_ACCOUNT` | — | Required Azure Storage account name |
 | `MBX_CACHE_AZURE_CONTAINER` | — | Required Azure Blob container name |
 | `MBX_CACHE_AZURE_PREFIX` | `v1` | Azure object-key prefix |

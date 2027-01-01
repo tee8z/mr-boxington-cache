@@ -19,14 +19,19 @@ use sha2::Digest as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 use tokio::{
     io::AsyncWriteExt,
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore},
+    task::JoinHandle,
 };
+use tokio_util::sync::CancellationToken;
 use tower_http::{
     compression::{CompressionLayer, CompressionLevel},
     decompression::RequestDecompressionLayer,
@@ -37,7 +42,7 @@ use tower_http::{
 
 use crate::{
     auth::{Access, Authorizer},
-    metadata::{CommitOutcome, ManifestCommitOutcome, MetadataStore},
+    metadata::{CommitOutcome, ManifestCommitOutcome, MetadataReadOnlyError, MetadataStore},
     metrics::Metrics,
     model::{
         ActionResult, Algorithm, Digest, Directory, RustcAction, RustcMetadata, TaskAction,
@@ -58,6 +63,13 @@ const ACCESS_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 /// a little memory, and losing one only makes eviction less well informed.
 const MAX_PENDING_ACCESSES: usize = 100_000;
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminStatus {
+    pub mode: String,
+    pub read_only: bool,
+    pub writer_released: bool,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub blobs: Arc<dyn BlobStore>,
@@ -68,6 +80,11 @@ pub struct AppState {
     spool: SpoolBudget,
     metrics: Arc<Metrics>,
     access: Arc<PendingAccess>,
+    read_only: Arc<AtomicBool>,
+    writer_released: Arc<AtomicBool>,
+    transition_lock: Arc<AsyncMutex<()>>,
+    maintenance_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    maintenance_task: Arc<AsyncMutex<Option<JoinHandle<()>>>>,
 }
 
 impl AppState {
@@ -100,8 +117,13 @@ impl AppState {
         max_spool_bytes: u64,
         metrics: Arc<Metrics>,
     ) -> Self {
+        let initial_read_only = metadata.is_read_only();
+        metrics.set_read_only(initial_read_only);
+        let read_only = Arc::new(AtomicBool::new(initial_read_only));
+        let writer_released = Arc::new(AtomicBool::new(initial_read_only));
         let access = Arc::new(PendingAccess {
             metadata: metadata.clone(),
+            read_only: read_only.clone(),
             pending: Mutex::default(),
         });
         tokio::spawn(flush_access(Arc::downgrade(&access)));
@@ -118,7 +140,92 @@ impl AppState {
             spool: SpoolBudget::new(max_spool_bytes),
             metrics,
             access,
+            read_only,
+            writer_released,
+            transition_lock: Arc::new(AsyncMutex::new(())),
+            maintenance_cancel: Arc::new(Mutex::new(None)),
+            maintenance_task: Arc::new(AsyncMutex::new(None)),
         }
+    }
+
+    pub fn with_read_only(self, read_only: bool) -> Self {
+        if read_only {
+            self.read_only.store(true, Ordering::Release);
+            self.writer_released.store(true, Ordering::Release);
+            self.metrics.set_read_only(true);
+        }
+        self
+    }
+
+    pub async fn attach_maintenance(&self, cancel: CancellationToken, task: JoinHandle<()>) {
+        *self
+            .maintenance_cancel
+            .lock()
+            .expect("maintenance cancel lock poisoned") = Some(cancel);
+        *self.maintenance_task.lock().await = Some(task);
+    }
+
+    pub async fn stop_maintenance(&self) {
+        if let Some(cancel) = self
+            .maintenance_cancel
+            .lock()
+            .expect("maintenance cancel lock poisoned")
+            .take()
+        {
+            cancel.cancel();
+        }
+        if let Some(task) = self.maintenance_task.lock().await.take() {
+            let _ = task.await;
+        }
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::Acquire) || self.metadata.is_read_only()
+    }
+
+    pub fn admin_status(&self) -> AdminStatus {
+        let read_only = self.is_read_only();
+        let writer_released = self.writer_released.load(Ordering::Acquire);
+        let mode = match (read_only, writer_released) {
+            (false, _) => "read-write",
+            (true, false) => "draining",
+            (true, true) => "read-only",
+        };
+        AdminStatus {
+            mode: mode.to_owned(),
+            read_only,
+            writer_released,
+        }
+    }
+
+    /// Transition the server into read-only mode for zero-downtime upgrade
+    /// cutovers: reject new writes with 503 before touching object storage,
+    /// stop online maintenance and access-time flushes, drain pending writes,
+    /// checkpoint SQLite WAL, and release the exclusive `.lock` sidecar while
+    /// continuing to serve cache reads. Idempotent.
+    pub async fn enter_read_only(&self) -> jdx_err::Result<AdminStatus> {
+        let _guard = self.transition_lock.lock().await;
+        if self.writer_released.load(Ordering::Acquire) {
+            return Ok(self.admin_status());
+        }
+        self.read_only.store(true, Ordering::Release);
+        self.metrics.set_read_only(true);
+        self.stop_maintenance().await;
+        self.access.clear();
+        self.metadata.enter_read_only().await?;
+        self.writer_released.store(true, Ordering::Release);
+        tracing::info!("entered read-only mode; writer drained and lock released");
+        Ok(self.admin_status())
+    }
+
+    fn require_writable(&self) -> Result<(), ApiError> {
+        if self.is_read_only() {
+            self.metrics.inc_read_only_rejected_write();
+            return Err(ApiError::unavailable(
+                "cache server is in read-only mode, retry later",
+            ));
+        }
+        Ok(())
     }
 
     pub async fn flush_access(&self) {
@@ -235,6 +342,7 @@ impl SpoolBudget {
 /// one background task writes them, one statement per namespace.
 struct PendingAccess {
     metadata: Arc<dyn MetadataStore>,
+    read_only: Arc<AtomicBool>,
     pending: Mutex<Pending>,
 }
 
@@ -251,6 +359,9 @@ impl PendingAccess {
     /// Losing an access record only makes eviction slightly less well
     /// informed, so this never fails a served blob, nor makes it wait.
     fn record(&self, namespace: &str, digests: &[Digest]) {
+        if self.read_only.load(Ordering::Acquire) || self.metadata.is_read_only() {
+            return;
+        }
         let mut pending = self.pending.lock().expect("access lock poisoned");
         let Pending { namespaces, len } = &mut *pending;
         // An entry is only made for a digest that fits, so the limit also
@@ -274,8 +385,16 @@ impl PendingAccess {
         }
     }
 
+    fn clear(&self) {
+        let mut pending = self.pending.lock().expect("access lock poisoned");
+        *pending = Pending::default();
+    }
+
     async fn flush(&self) {
         let pending = std::mem::take(&mut *self.pending.lock().expect("access lock poisoned"));
+        if self.read_only.load(Ordering::Acquire) || self.metadata.is_read_only() {
+            return;
+        }
         let mut failed = 0_usize;
         let mut last_error = None;
         for (namespace, digests) in pending.namespaces {
@@ -367,11 +486,45 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Loopback-only administrative router for zero-downtime upgrade cutovers.
+pub fn admin_router(state: AppState) -> Router {
+    Router::new()
+        .route("/status", get(admin_status_handler))
+        .route("/read-only", post(admin_read_only_handler))
+        .route("/drain", post(admin_read_only_handler))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn admin_status_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.admin_status())
+}
+
+async fn admin_read_only_handler(
+    State(state): State<AppState>,
+) -> Result<Json<AdminStatus>, ApiError> {
+    let status = state.enter_read_only().await.map_err(ApiError::internal)?;
+    Ok(Json(status))
+}
+
 /// Drop the row of a blob the metadata lists but storage no longer holds.
 ///
 /// A row removed while another upload recreates the object costs one more
 /// upload, which registers the row again.
-async fn forget_missing_blob(metadata: &dyn MetadataStore, namespace: &str, digest: &Digest) {
+async fn forget_missing_blob(
+    metadata: &dyn MetadataStore,
+    read_only: bool,
+    namespace: &str,
+    digest: &Digest,
+) {
+    if read_only || metadata.is_read_only() {
+        tracing::debug!(
+            namespace,
+            hash = %digest.hash,
+            "skipping forget of missing blob in read-only mode"
+        );
+        return;
+    }
     tracing::info!(namespace, hash = %digest.hash, "forgetting a visible blob missing from storage");
     if let Err(error) = metadata.forget_blob(namespace, digest).await {
         tracing::warn!(%error, "could not forget a blob missing from storage");
@@ -436,7 +589,13 @@ async fn get_blob(
         .access
         .record(&namespace, std::slice::from_ref(&digest));
     let Some(blob) = state.blobs.get(&digest).await.map_err(ApiError::internal)? else {
-        forget_missing_blob(state.metadata.as_ref(), &namespace, &digest).await;
+        forget_missing_blob(
+            state.metadata.as_ref(),
+            state.is_read_only(),
+            &namespace,
+            &digest,
+        )
+        .await;
         state.metrics.inc_blob_miss();
         return Err(ApiError::not_found("blob not found"));
     };
@@ -458,6 +617,7 @@ async fn put_blob(
     body: Body,
 ) -> Result<StatusCode, ApiError> {
     let namespace = state.auth.authorize(&headers, Access::Write).await?;
+    state.require_writable()?;
     require_immutable_precondition(&headers)?;
     let digest = parse_digest(parts)?;
     if digest.size > state.max_blob_bytes {
@@ -475,7 +635,13 @@ async fn put_blob(
             .await
             .map_err(ApiError::internal)?
         {
-            forget_missing_blob(state.metadata.as_ref(), &namespace, &digest).await;
+            forget_missing_blob(
+                state.metadata.as_ref(),
+                state.is_read_only(),
+                &namespace,
+                &digest,
+            )
+            .await;
             return Err(ApiError::unavailable(
                 "blob left storage during the upload, retry",
             ));
@@ -632,6 +798,7 @@ async fn put_blob_pack(
     body: Body,
 ) -> Result<Response, ApiError> {
     let namespace = state.auth.authorize(&headers, Access::Write).await?;
+    state.require_writable()?;
     let declared_blobs = required_u64_header(&headers, PACK_BLOBS_HEADER)?;
     let declared_bytes = required_u64_header(&headers, PACK_BYTES_HEADER)?;
     if declared_blobs > MAX_BATCH_ITEMS as u64 {
@@ -950,6 +1117,7 @@ async fn pack_blobs(
     }
     let pack_blobs = entries.len();
     let stream_metrics = metrics.clone();
+    let read_only = state.read_only.clone();
     let response_stream = async_stream::try_stream! {
         pack_guard.record_first_byte();
         yield Bytes::from_static(BLOB_PACK_MAGIC);
@@ -958,6 +1126,7 @@ async fn pack_blobs(
             let metadata = metadata.clone();
             let namespace = namespace.clone();
             let stream_metrics = stream_metrics.clone();
+            let read_only = read_only.clone();
             async move {
                 let started = Instant::now();
                 let blob = match store.get(&digest).await {
@@ -967,7 +1136,13 @@ async fn pack_blobs(
                     }
                     Ok(None) => {
                         stream_metrics.observe_pack_storage_get("missing", started.elapsed());
-                        forget_missing_blob(metadata.as_ref(), &namespace, &digest).await;
+                        forget_missing_blob(
+                            metadata.as_ref(),
+                            read_only.load(Ordering::Acquire),
+                            &namespace,
+                            &digest,
+                        )
+                        .await;
                         return Err(io::Error::new(io::ErrorKind::NotFound, "visible blob is missing from storage"));
                     }
                     Err(error) => {
@@ -1115,6 +1290,7 @@ async fn put_action_result(
     Json(result): Json<ActionResult>,
 ) -> Result<StatusCode, ApiError> {
     let namespace = state.auth.authorize(&headers, Access::Write).await?;
+    state.require_writable()?;
     require_immutable_precondition(&headers)?;
     let action = parse_action_digest(parts)?;
     if result.version != 1 || result.action != action {
@@ -1224,6 +1400,7 @@ async fn put_action_manifest(
         .auth
         .authorize(request.headers(), Access::Write)
         .await?;
+    state.require_writable()?;
     let headers = request.headers().clone();
     let body = to_bytes(request.into_body(), MAX_ACTION_MANIFEST_BYTES)
         .await
@@ -1320,7 +1497,13 @@ async fn validate_tree(state: &AppState, namespace: &str, root: &Digest) -> Resu
             return Err(ApiError::unprocessable("directory object is missing"));
         }
         let Some(mut blob) = state.blobs.get(&digest).await.map_err(ApiError::internal)? else {
-            forget_missing_blob(state.metadata.as_ref(), namespace, &digest).await;
+            forget_missing_blob(
+                state.metadata.as_ref(),
+                state.is_read_only(),
+                namespace,
+                &digest,
+            )
+            .await;
             return Err(ApiError::unprocessable("directory object is missing"));
         };
         let mut bytes = Vec::with_capacity(digest.size as usize);
@@ -1710,7 +1893,13 @@ async fn read_canonical_object(
         return Err(ApiError::unprocessable(format!("{label} blob is missing")));
     }
     let Some(mut blob) = state.blobs.get(digest).await.map_err(ApiError::internal)? else {
-        forget_missing_blob(state.metadata.as_ref(), namespace, digest).await;
+        forget_missing_blob(
+            state.metadata.as_ref(),
+            state.is_read_only(),
+            namespace,
+            digest,
+        )
+        .await;
         return Err(ApiError::unprocessable(format!("{label} blob is missing")));
     };
     let mut bytes = Vec::with_capacity(digest.size as usize);
@@ -1913,6 +2102,17 @@ impl ApiError {
         // clears on its own, from a fault. Callers pass whatever error they
         // hold, hence the downcast.
         let any = &error as &dyn std::any::Any;
+        let read_only_err = any
+            .downcast_ref::<jdx_err::Error>()
+            .and_then(|error| error.downcast_ref::<MetadataReadOnlyError>())
+            .or_else(|| any.downcast_ref::<MetadataReadOnlyError>());
+        if read_only_err.is_some() {
+            tracing::warn!(%error, "request rejected: metadata store is in read-only mode");
+            return Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cache server is in read-only mode, retry later",
+            );
+        }
         #[cfg(any(feature = "postgres", feature = "sqlite"))]
         {
             let sqlx_err = any
@@ -4265,6 +4465,7 @@ mod tests {
     fn drops_accesses_past_the_pending_limit() {
         let access = PendingAccess {
             metadata: Arc::new(MemoryMetadata::default()),
+            read_only: Arc::new(AtomicBool::new(false)),
             pending: Mutex::default(),
         };
         let digests = (0..=MAX_PENDING_ACCESSES)
@@ -4286,6 +4487,7 @@ mod tests {
         let metadata = Arc::new(TouchProbe::default());
         let access = PendingAccess {
             metadata: metadata.clone(),
+            read_only: Arc::new(AtomicBool::new(false)),
             pending: Mutex::default(),
         };
         let mut both = vec![digest(b"first"), digest(b"second")];

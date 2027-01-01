@@ -33,6 +33,13 @@ config:
   maintenanceIntervalSeconds: ""
   maintenanceRetentionDays: ""
   maintenanceBatchSize: ""
+  # Read-only mode and loopback admin control plane for zero-downtime cutovers.
+  readOnly: false
+  adminListen: ""
+  # When true (requires config.adminListen), adds a distroless preStop hook
+  # that drains writes, checkpoints SQLite WAL, and releases `.lock` before
+  # SIGTERM.
+  preStopReadOnly: false
   azureAccount: ""
   azureContainer: ""
   azurePrefix: v1

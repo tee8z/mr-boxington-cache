@@ -107,7 +107,10 @@ MBX_CACHE_S3_PREFIX=mbx-lab/v1/
 | `MBX_CACHE_MAINTENANCE_INTERVAL_SECONDS` | `--maintenance-interval-seconds` | `0` | Scheduled online cleanup interval in seconds (`0` disables scheduled cleanup). |
 | `MBX_CACHE_MAINTENANCE_RETENTION_DAYS` | `--maintenance-retention-days` | `35` | Age threshold in days for scheduled online cleanup. |
 | `MBX_CACHE_MAINTENANCE_BATCH_SIZE` | `--maintenance-batch-size` | `1000` | Maximum rows deleted per bounded transaction during online cleanup. |
-| `MBX_CACHE_SWEEP_METADATA_OLDER_THAN_DAYS` | `--sweep-metadata-older-than-days` | unset | Run a one-shot offline metadata sweep and exit without serving. |
+| `MBX_CACHE_SWEEP_METADATA_OLDER_THAN_DAYS` | `--sweep-metadata-older-than-days` | unset | Run a one-shot offline metadata sweep and exit without serving. Cannot be combined with `--read-only`. |
+| `MBX_CACHE_READ_ONLY` | `--read-only` | `false` | Start directly in read-only mode: serve cache reads, reject writes with HTTP `503` + `Retry-After` before touching S3, disable maintenance/access-time writes, and open SQLite strictly read-only without acquiring `.lock`. |
+| `MBX_CACHE_ADMIN_LISTEN` | `--admin-listen` | unset | Optional loopback-only HTTP control listener (for example `127.0.0.1:8081`) serving `GET /status` and `POST /read-only` (alias `POST /drain`) for zero-downtime upgrades. Non-loopback addresses are rejected at startup. |
+| `MBX_CACHE_TRIGGER_READ_ONLY_URL` | `--trigger-read-only-url` | unset | One-shot HTTP `POST` helper returning exit code `0` on `2xx` (for distroless Kubernetes `preStop` hooks and upgrade scripts). |
 | — | `--healthcheck-url` | unset | HTTP GET health probe returning exit code `0` on `2xx` (for distroless containers). |
 
 ## Observability
@@ -126,6 +129,8 @@ the SQLite backend and instrumentation expose:
 - `mbx_cache_storage_put_duration_seconds{outcome="created|existing|error"}` — Artifact upload duration to object storage.
 - `mbx_cache_storage_get_duration_seconds{outcome="hit|missing|error"}` — End-to-end artifact download duration from object storage.
 - `mbx_cache_maintenance_runs_total{outcome="completed|cancelled|error"}`, `mbx_cache_maintenance_duration_seconds`, and `mbx_cache_maintenance_deleted_records_total{table="namespace_blobs|action_results|action_manifests"}` — Scheduled online cleanup telemetry.
+- `mbx_cache_read_only` — `1` when serving read-only (startup `--read-only` or after runtime cutover), `0` when read-write.
+- `mbx_cache_read_only_rejected_writes_total` — Write requests rejected with HTTP `503` before touching object storage while in read-only mode.
 
 ## Maintenance and S3 lifecycle coordination
 
@@ -375,6 +380,143 @@ Note: Litestream protects cache warmth across EBS volume loss or node
 replacement, while S3 remains the source of truth for content-addressed
 artifacts. Even if a Litestream replica is absent or slightly behind,
 `mbx-cache` handles missing metadata or missing S3 objects safely.
+
+## Zero-downtime upgrades (read-only cutover)
+
+`mbx` clients treat transient HTTP `503` responses on cache writes as non-fatal
+warnings while continuing to download cached artifacts at full speed. Putting
+the old `mbx-cache` instance into **read-only mode** before switching traffic
+eliminates the warm-hit gap during upgrades without failing active CI builds.
+
+### What happens when `mbx-cache` enters read-only mode
+
+Triggering read-only mode (via `POST /read-only` or `POST /drain` on
+`--admin-listen`, or via `kill -USR1 <pid>` on Unix) is **idempotent** and
+performs these steps in order:
+
+1. **Immediate write gate (`503 Retry-After: 1`):** All write endpoints
+   (`PUT /v1/blobs/*`, `POST /v1/blobs:pack-upload`, `PUT /v1/action-results/*`,
+   `PUT /v1/action-manifests/*`) reject requests immediately after auth and
+   **before** spooling or uploading to S3 (preventing orphaned S3 blobs), and
+   increment `mbx_cache_read_only_rejected_writes_total`.
+2. **Stop background writes:** Online maintenance is cancelled and awaited,
+   `PendingAccess` `touch_blobs` flushes are cleared/paused, and `GET` misses on
+   missing S3 objects skip `forget_blob`.
+3. **Zero-gap reader swap:** A standalone strictly read-only SQLite pool
+   (`read_only(true)` + `PRAGMA query_only = ON`) is opened and swapped in for
+   all read queries so warm cache reads continue uninterrupted.
+4. **Drain, checkpoint, and release `.lock`:** Every already-admitted write in
+   `sole-writer` drains in FIFO order, a `PRAGMA wal_checkpoint(TRUNCATE)`
+   flushes WAL frames into the main `.sqlite3` file, `ManagedDatabase::shutdown()`
+   closes the sole writable connection, and the `<db_path>.lock` sidecar is
+   released.
+5. **Status & metrics:** `GET /status` on `--admin-listen` returns
+   `{"mode":"read-only","read_only":true,"writer_released":true}` and
+   `/metrics` reports `mbx_cache_read_only 1`.
+
+The loopback admin listener (`--admin-listen 127.0.0.1:8081`) rejects any
+non-loopback bind address at startup so the control plane is never exposed to
+CI workers.
+
+### Pattern 1: Kubernetes + Litestream blue/green cutover (cross-node EBS)
+
+An AWS EBS `ReadWriteOnce` volume cannot attach to two nodes simultaneously, so
+cross-node zero-downtime upgrades in Kubernetes pair read-only cutover with
+Litestream S3 replication:
+
+1. Enable the loopback admin listener on both blue and green pods (or set
+   `config.adminListen: "127.0.0.1:8081"` and `config.preStopReadOnly: true` in
+   the Helm chart):
+
+   ```yaml
+   env:
+     - name: MBX_CACHE_ADMIN_LISTEN
+       value: "127.0.0.1:8081"
+   lifecycle:
+     preStop:
+       exec:
+         # Works in the distroless image with no curl or shell required.
+         command:
+           - /usr/local/bin/mbx-cache
+           - --trigger-read-only-url
+           - http://127.0.0.1:8081/read-only
+   ```
+
+2. **Freeze the active (blue) pod into read-only mode** while it keeps serving
+   all warm hits:
+
+   ```sh
+   kubectl exec deploy/mbx-cache-blue -c mbx-cache -- \
+     /usr/local/bin/mbx-cache --trigger-read-only-url http://127.0.0.1:8081/read-only
+   ```
+
+   Wait for the command to print
+   `{"mode":"read-only","read_only":true,"writer_released":true}`.
+3. **Flush the final Litestream WAL segment** from the blue pod (wait one
+   `sync-interval`, or invoke Litestream's control socket / `litestream sync` if
+   enabled). Because the blue pod is read-only with a truncated WAL, S3 now
+   holds 100% of committed metadata.
+4. **Scale up the new (green) pod** with its own fresh EBS volume. Its
+   `litestream-restore` init container restores the latest SQLite snapshot from
+   S3 (~1–2 seconds for a typical metadata DB) and `mbx-cache` comes up
+   read-write and passes `/v1/status`.
+5. **Flip the Kubernetes `Service` selector** from `slot: blue` to `slot: green`.
+   New writes and reads immediately hit green.
+6. **Scale down blue** (`terminationGracePeriodSeconds: 60`). Active blob
+   downloads drain cleanly before the old pod exits.
+
+### Pattern 2: Single-host NixOS / systemd slot cutover (in-place writer handoff)
+
+When two service slots (`mbx-cache-blue` and `mbx-cache-green`) run on the same
+NixOS host behind Caddy or nginx and share `/var/lib/mbx-cache/metadata.sqlite3`:
+
+1. Configure both slots with `--admin-listen` on distinct loopback ports (for
+   example `127.0.0.1:8081` for blue and `127.0.0.1:8082` for green) and add
+   `ExecReload` using `--trigger-read-only-url` (or `kill -USR1 $MAINPID`):
+
+   ```nix
+   serviceConfig = {
+     ExecStart = "... --listen 127.0.0.1:8080 --admin-listen 127.0.0.1:8081 ...";
+     ExecReload = "${mbxCache}/bin/mbx-cache --trigger-read-only-url http://127.0.0.1:8081/read-only";
+   };
+   ```
+
+2. **Put the active slot (blue) into read-only mode:**
+
+   ```sh
+   mbx-cache --trigger-read-only-url http://127.0.0.1:8081/read-only
+   # {"mode":"read-only","read_only":true,"writer_released":true}
+   ```
+
+   Blue drains all queued writes, checkpoints the WAL, and releases
+   `/var/lib/mbx-cache/metadata.sqlite3.lock` while continuing to serve 100% of
+   warm cache reads over its read-only SQLite pool.
+3. **Start the new slot (green)** in read-write mode on the same SQLite path:
+
+   ```sh
+   systemctl start mbx-cache-green.service
+   mbx-cache --healthcheck-url http://127.0.0.1:8090/v1/status
+   ```
+
+   Green acquires `.lock`, opens the sole writer, applies any new migrations,
+   and passes `/v1/status`. Any commits green writes to WAL are immediately
+   visible to blue's read-only connections as well.
+4. **Flip Caddy / nginx** upstream from blue (`127.0.0.1:8080`) to green
+   (`127.0.0.1:8090`) and reload the proxy.
+5. **Stop blue** (`systemctl stop mbx-cache-blue.service`). Active downloads
+   drain cleanly on `SIGTERM` before blue closes its read-only pool and exits.
+
+### Startup `--read-only` mode
+
+Starting `mbx-cache --read-only` (or `MBX_CACHE_READ_ONLY=true`) opens an
+existing SQLite file strictly read-only (`SQLITE_OPEN_READ_ONLY` +
+`PRAGMA query_only = ON`) without acquiring `.lock` or running migrations. This
+is useful for:
+
+- Inspecting or serving warm hits from a restored SQLite snapshot without risk
+  of mutating it.
+- Running a read-only shadow instance on the same host alongside the sole
+  read-write instance during cutover verification.
 
 ## Container packaging and local development
 

@@ -63,6 +63,12 @@ pub enum ManifestCommitOutcome {
     PreconditionFailed,
 }
 
+/// Returned when a write operation is attempted against a read-only metadata
+/// store (for example during a zero-downtime upgrade cutover).
+#[derive(Debug, thiserror::Error)]
+#[error("metadata store is in read-only mode")]
+pub struct MetadataReadOnlyError;
+
 #[async_trait]
 pub trait MetadataStore: Send + Sync {
     async fn visible_blobs(
@@ -184,6 +190,16 @@ pub trait MetadataStore: Send + Sync {
     fn storage_stats(&self) -> Option<StorageStats> {
         None
     }
+    /// Whether this metadata store is currently in read-only mode.
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    /// Transition this metadata store into read-only mode, draining in-flight
+    /// writes, checkpointing any WAL, and releasing exclusive writer locks
+    /// while continuing to serve reads. Idempotent.
+    async fn enter_read_only(&self) -> jdx_err::Result<()> {
+        Ok(())
+    }
     /// Gracefully drain pending writes and close connections before process exit.
     async fn shutdown(&self) -> jdx_err::Result<()> {
         Ok(())
@@ -227,6 +243,7 @@ pub async fn from_config(
             busy_timeout: Duration::from_secs(config.sqlite_busy_timeout),
             queue_wait_timeout: Duration::from_secs(config.sqlite_queue_wait_timeout),
             synchronous: config.sqlite_synchronous,
+            read_only: config.read_only,
         },
         metrics,
     )

@@ -3,7 +3,8 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions as FsOpenOptions, TryLockError};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -12,14 +13,15 @@ use sole_writer::{
     CheckpointMode, Database, ManagedDatabase, OpenOptions, SqliteStore, WriteError, WriteOutcome,
     WriterObserver,
 };
-use sqlx::{AssertSqlSafe, Row, SqliteConnection};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::{AssertSqlSafe, Row, SqliteConnection, SqlitePool};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    CommitOutcome, ManifestCommitOutcome, ManifestRecord, MetadataStore, PoolStats, StorageStats,
-    SweepOutcome,
+    CommitOutcome, ManifestCommitOutcome, ManifestRecord, MetadataReadOnlyError, MetadataStore,
+    PoolStats, StorageStats, SweepOutcome,
 };
 use crate::config::SqliteSynchronousMode;
 use crate::metrics::Metrics;
@@ -47,6 +49,7 @@ pub struct SqliteOptions {
     pub busy_timeout: Duration,
     pub queue_wait_timeout: Duration,
     pub synchronous: SqliteSynchronousMode,
+    pub read_only: bool,
 }
 
 impl Default for SqliteOptions {
@@ -56,6 +59,7 @@ impl Default for SqliteOptions {
             busy_timeout: Duration::from_secs(5),
             queue_wait_timeout: Duration::from_secs(15),
             synchronous: SqliteSynchronousMode::Normal,
+            read_only: false,
         }
     }
 }
@@ -109,18 +113,73 @@ impl WriterObserver for MetricsWriterObserver {
     }
 }
 
-struct SqliteLifecycle {
-    managed: ManagedDatabase<Database>,
-    /// Held until after `managed.shutdown()` completes so no second server or
-    /// offline sweep process can open the database concurrently.
-    _process_lock: File,
+enum SqliteMode {
+    ReadWrite {
+        db: Database,
+        managed: ManagedDatabase<Database>,
+        /// Held until after `managed.shutdown()` completes so no second server or
+        /// offline sweep process can open the database concurrently.
+        _process_lock: File,
+    },
+    ReadOnly {
+        readers: SqlitePool,
+    },
+    Closed,
 }
 
 pub struct SqliteMetadata {
-    db: Database,
+    /// Active read-only pool used by all read queries. Starts as
+    /// `managed.handle().readers()` in read-write mode and is swapped to a
+    /// standalone read-only pool before shutting down `ManagedDatabase` during
+    /// `enter_read_only()` so reads continue without interruption.
+    readers: StdRwLock<SqlitePool>,
+    /// Active sole-writer handle (`Some` only while in read-write mode).
+    writer: StdRwLock<Option<Database>>,
+    read_only: AtomicBool,
     path: PathBuf,
+    reader_max_connections: u32,
+    busy_timeout: Duration,
     metrics: Arc<Metrics>,
-    lifecycle: Mutex<Option<SqliteLifecycle>>,
+    lifecycle: Mutex<SqliteMode>,
+}
+
+async fn open_read_only_pool(
+    path: &Path,
+    reader_max_connections: u32,
+    busy_timeout: Duration,
+) -> jdx_err::Result<SqlitePool> {
+    jdx_err::ensure!(
+        path.exists(),
+        "SQLite database {} does not exist (cannot open in read-only mode)",
+        path.display()
+    );
+    let connect_options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .create_if_missing(false)
+        .busy_timeout(busy_timeout);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(reader_max_connections)
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("PRAGMA query_only = ON")
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("PRAGMA foreign_keys = ON")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(connect_options)
+        .await
+        .with_context(|| format!("open SQLite database {} in read-only mode", path.display()))?;
+    // Verify the database file is readable and healthy before advertising ready.
+    sqlx::query("SELECT 1")
+        .execute(&pool)
+        .await
+        .with_context(|| format!("verify read-only SQLite database {}", path.display()))?;
+    Ok(pool)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -160,6 +219,21 @@ impl SqliteMetadata {
         );
 
         let path = parse_sqlite_url(url)?;
+        if options.read_only {
+            let readers =
+                open_read_only_pool(&path, reader_max_connections, options.busy_timeout).await?;
+            return Ok(Self {
+                readers: StdRwLock::new(readers.clone()),
+                writer: StdRwLock::new(None),
+                read_only: AtomicBool::new(true),
+                path,
+                reader_max_connections,
+                busy_timeout: options.busy_timeout,
+                metrics,
+                lifecycle: Mutex::new(SqliteMode::ReadOnly { readers }),
+            });
+        }
+
         let process_lock = acquire_process_lock(&path)?;
 
         let open_options = OpenOptions::new(&path, options.writer_queue_capacity)
@@ -179,16 +253,40 @@ impl SqliteMetadata {
         .await
         .map_err(|err| jdx_err::err!("open SQLite database {}: {err:#}", path.display()))?;
         let db = managed.handle();
+        let readers = db.readers().clone();
 
         Ok(Self {
-            db,
+            readers: StdRwLock::new(readers),
+            writer: StdRwLock::new(Some(db.clone())),
+            read_only: AtomicBool::new(false),
             path,
+            reader_max_connections,
+            busy_timeout: options.busy_timeout,
             metrics,
-            lifecycle: Mutex::new(Some(SqliteLifecycle {
+            lifecycle: Mutex::new(SqliteMode::ReadWrite {
+                db,
                 managed,
                 _process_lock: process_lock,
-            })),
+            }),
         })
+    }
+
+    fn readers(&self) -> SqlitePool {
+        self.readers
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    fn writer(&self) -> jdx_err::Result<Database> {
+        if self.read_only.load(Ordering::Acquire) {
+            return Err(jdx_err::Error::from(MetadataReadOnlyError));
+        }
+        self.writer
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+            .ok_or_else(|| jdx_err::Error::from(MetadataReadOnlyError))
     }
 
     async fn write<T, F>(&self, apply: F) -> jdx_err::Result<T>
@@ -202,13 +300,13 @@ impl SqliteMetadata {
             + Send
             + 'static,
     {
+        let db = self.writer()?;
         let submitted = Instant::now();
         let tx_started = Arc::new(OnceLock::<Instant>::new());
         let tx_started_inner = tx_started.clone();
         let metrics = self.metrics.clone();
 
-        let result = self
-            .db
+        let result = db
             .write::<T, SqliteWriteError, _>(move |conn, now| {
                 Box::pin(async move {
                     let entered = Instant::now();
@@ -249,7 +347,7 @@ impl SqliteMetadata {
     {
         // Yield politely if CI workers already have writes in the queue.
         for _ in 0..MAINTENANCE_MAX_YIELDS {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || self.read_only.load(Ordering::Acquire) {
                 return Ok(None);
             }
             if self.metrics.sqlite_writer_queue_depth() <= 0 {
@@ -263,7 +361,10 @@ impl SqliteMetadata {
 
         let mut backoff = Duration::from_millis(50);
         for attempt in 0..=MAINTENANCE_UNAVAILABLE_RETRIES {
-            if cancel.is_cancelled() || self.db.mutations().is_closed() {
+            let Ok(db) = self.writer() else {
+                return Ok(None);
+            };
+            if cancel.is_cancelled() || db.mutations().is_closed() {
                 return Ok(None);
             }
             let op = make_op();
@@ -273,7 +374,8 @@ impl SqliteMetadata {
                     if matches!(
                         err.downcast_ref::<WriteError>(),
                         Some(WriteError::Unavailable)
-                    ) && !self.db.mutations().is_closed()
+                    ) && !db.mutations().is_closed()
+                        && !self.read_only.load(Ordering::Acquire)
                         && attempt < MAINTENANCE_UNAVAILABLE_RETRIES =>
                 {
                     tokio::select! {
@@ -282,6 +384,9 @@ impl SqliteMetadata {
                     }
                     backoff = (backoff * 2).min(Duration::from_millis(500));
                 }
+                Err(err) if err.downcast_ref::<MetadataReadOnlyError>().is_some() => {
+                    return Ok(None);
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -289,19 +394,34 @@ impl SqliteMetadata {
     }
 
     #[cfg(test)]
-    pub(crate) fn database(&self) -> &Database {
-        &self.db
+    pub(crate) fn database(&self) -> Database {
+        self.writer().expect("database called in read-only mode")
     }
 
     #[cfg(test)]
     pub(crate) async fn abort_for_test(&self) {
-        let lifecycle = self.lifecycle.lock().await.take();
-        if let Some(lifecycle) = lifecycle {
-            // Drop ManagedDatabase without calling shutdown(), which aborts the
-            // sole writer task cleanly like an abrupt process crash, then drop
-            // the process lock so a test can immediately reopen the database.
-            drop(lifecycle.managed);
-            drop(lifecycle._process_lock);
+        self.read_only.store(true, Ordering::Release);
+        *self
+            .writer
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+        let mode = std::mem::replace(&mut *self.lifecycle.lock().await, SqliteMode::Closed);
+        match mode {
+            SqliteMode::ReadWrite {
+                managed,
+                _process_lock,
+                ..
+            } => {
+                // Drop ManagedDatabase without calling shutdown(), which aborts the
+                // sole writer task cleanly like an abrupt process crash, then drop
+                // the process lock so a test can immediately reopen the database.
+                drop(managed);
+                drop(_process_lock);
+            }
+            SqliteMode::ReadOnly { readers } => {
+                readers.close().await;
+            }
+            SqliteMode::Closed => {}
         }
     }
 }
@@ -537,7 +657,8 @@ impl MetadataStore for SqliteMetadata {
                     .bind(*size);
             }
             query = query.bind(namespace);
-            let rows = query.fetch_all(self.db.readers()).await?;
+            let readers = self.readers();
+            let rows = query.fetch_all(&readers).await?;
             let found: HashSet<(String, String, i64)> = rows
                 .into_iter()
                 .map(|row| {
@@ -561,6 +682,7 @@ impl MetadataStore for SqliteMetadata {
         let Ok(size) = i64::try_from(digest.size) else {
             return Ok(false);
         };
+        let readers = self.readers();
         let exists = sqlx::query_scalar::<_, i64>(
             "SELECT 1 FROM namespace_blobs \
              WHERE namespace = ?1 AND algorithm = ?2 AND hash = ?3 AND size = ?4 \
@@ -570,7 +692,7 @@ impl MetadataStore for SqliteMetadata {
         .bind(&digest.algorithm)
         .bind(&digest.hash)
         .bind(size)
-        .fetch_optional(self.db.readers())
+        .fetch_optional(&readers)
         .await?;
         Ok(exists.is_some())
     }
@@ -639,6 +761,12 @@ impl MetadataStore for SqliteMetadata {
     }
 
     async fn touch_blobs(&self, namespace: &str, digests: &[Digest]) -> jdx_err::Result<()> {
+        if self.read_only.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Ok(db) = self.writer() else {
+            return Ok(());
+        };
         let digests = representable_digests(digests);
         if digests.is_empty() {
             return Ok(());
@@ -647,7 +775,8 @@ impl MetadataStore for SqliteMetadata {
         // Pre-filter on the read-only pool so warm cache reads inside the 1-hour
         // refresh window never enter the sole-writer queue at all.
         let read_cutoff =
-            now_millis(self.db.mutations().now()).saturating_sub(ACCESS_REFRESH_INTERVAL_MS);
+            now_millis(db.mutations().now()).saturating_sub(ACCESS_REFRESH_INTERVAL_MS);
+        let readers = self.readers();
         let mut stale: Vec<(String, String, i64)> = Vec::new();
         let mut seen_stale = HashSet::new();
 
@@ -673,7 +802,7 @@ impl MetadataStore for SqliteMetadata {
                     .bind(*size);
             }
             query = query.bind(namespace).bind(read_cutoff);
-            let rows = query.fetch_all(self.db.readers()).await?;
+            let rows = query.fetch_all(&readers).await?;
             for row in rows {
                 let key = (
                     row.try_get::<String, _>("algorithm")?,
@@ -725,6 +854,7 @@ impl MetadataStore for SqliteMetadata {
         let Ok(size) = i64::try_from(action.size) else {
             return Ok(None);
         };
+        let readers = self.readers();
         let row = sqlx::query(
             "SELECT result FROM action_results \
              WHERE namespace = ?1 AND algorithm = ?2 AND hash = ?3 AND size = ?4",
@@ -733,7 +863,7 @@ impl MetadataStore for SqliteMetadata {
         .bind(&action.algorithm)
         .bind(&action.hash)
         .bind(size)
-        .fetch_optional(self.db.readers())
+        .fetch_optional(&readers)
         .await?;
         row.map(|row| {
             let raw: String = row.try_get("result")?;
@@ -774,7 +904,8 @@ impl MetadataStore for SqliteMetadata {
                     .bind(*size);
             }
             query = query.bind(namespace);
-            let rows = query.fetch_all(self.db.readers()).await?;
+            let readers = self.readers();
+            let rows = query.fetch_all(&readers).await?;
             let mut found = HashMap::with_capacity(rows.len());
             for row in rows {
                 let algorithm: String = row.try_get("algorithm")?;
@@ -827,7 +958,8 @@ impl MetadataStore for SqliteMetadata {
                     .bind(*size);
             }
             query = query.bind(namespace);
-            let rows = query.fetch_all(self.db.readers()).await?;
+            let readers = self.readers();
+            let rows = query.fetch_all(&readers).await?;
             let found: HashSet<(String, String, i64)> = rows
                 .into_iter()
                 .map(|row| {
@@ -923,6 +1055,7 @@ impl MetadataStore for SqliteMetadata {
         let Ok(size) = i64::try_from(key.size) else {
             return Ok(None);
         };
+        let readers = self.readers();
         let row = sqlx::query(
             "SELECT etag, manifest FROM action_manifests \
              WHERE namespace = ?1 AND algorithm = ?2 AND hash = ?3 AND size = ?4",
@@ -931,7 +1064,7 @@ impl MetadataStore for SqliteMetadata {
         .bind(&key.algorithm)
         .bind(&key.hash)
         .bind(size)
-        .fetch_optional(self.db.readers())
+        .fetch_optional(&readers)
         .await?;
         row.map(|row| {
             let etag: String = row.try_get("etag")?;
@@ -1046,8 +1179,10 @@ impl MetadataStore for SqliteMetadata {
             })
             .await?;
 
-        if outcome.blobs > 0 || outcome.action_results > 0 || outcome.manifests > 0 {
-            let _ = self.db.checkpoint(CheckpointMode::Truncate).await;
+        if (outcome.blobs > 0 || outcome.action_results > 0 || outcome.manifests > 0)
+            && let Ok(db) = self.writer()
+        {
+            let _ = db.checkpoint(CheckpointMode::Truncate).await;
         }
         Ok(outcome)
     }
@@ -1058,8 +1193,9 @@ impl MetadataStore for SqliteMetadata {
         batch_size: usize,
         cancel: CancellationToken,
     ) -> jdx_err::Result<SweepOutcome> {
+        let db = self.writer()?;
         let batch_limit = i64::try_from(batch_size.max(1)).unwrap_or(i64::MAX);
-        let cutoff = cutoff_millis(self.db.mutations().now(), older_than_days);
+        let cutoff = cutoff_millis(db.mutations().now(), older_than_days);
         let mut total = SweepOutcome::default();
 
         // Phase 1: expired namespace_blobs in bounded batches.
@@ -1161,15 +1297,16 @@ impl MetadataStore for SqliteMetadata {
 
         if (total.blobs > 0 || total.action_results > 0 || total.manifests > 0)
             && !cancel.is_cancelled()
+            && let Ok(db) = self.writer()
         {
-            let _ = self.db.checkpoint(CheckpointMode::Passive).await;
+            let _ = db.checkpoint(CheckpointMode::Passive).await;
         }
 
         Ok(total)
     }
 
     fn pool_stats(&self) -> Option<PoolStats> {
-        let readers = self.db.readers();
+        let readers = self.readers();
         Some(PoolStats {
             max: readers.options().get_max_connections(),
             open: readers.size(),
@@ -1187,21 +1324,93 @@ impl MetadataStore for SqliteMetadata {
         })
     }
 
-    async fn shutdown(&self) -> jdx_err::Result<()> {
-        let lifecycle = self.lifecycle.lock().await.take();
-        if let Some(SqliteLifecycle {
+    fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::Acquire)
+    }
+
+    async fn enter_read_only(&self) -> jdx_err::Result<()> {
+        let mut guard = self.lifecycle.lock().await;
+        match &*guard {
+            SqliteMode::ReadOnly { .. } | SqliteMode::Closed => {
+                self.read_only.store(true, Ordering::Release);
+                return Ok(());
+            }
+            SqliteMode::ReadWrite { .. } => {}
+        }
+
+        // Open a standalone strictly read-only pool before shutting down
+        // ManagedDatabase so concurrent cache readers never experience a gap.
+        let standalone_readers =
+            open_read_only_pool(&self.path, self.reader_max_connections, self.busy_timeout).await?;
+
+        self.read_only.store(true, Ordering::Release);
+        *self
+            .writer
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+        *self
+            .readers
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = standalone_readers.clone();
+
+        let previous = std::mem::replace(
+            &mut *guard,
+            SqliteMode::ReadOnly {
+                readers: standalone_readers,
+            },
+        );
+        if let SqliteMode::ReadWrite {
+            db,
             managed,
             _process_lock,
-        }) = lifecycle
+        } = previous
         {
-            let result = managed
-                .shutdown()
-                .await
-                .map_err(|err| jdx_err::err!("shutdown SQLite sole-writer: {err:#}"));
-            // Explicitly drop the process lock only after the sole-writer and
-            // read pools have finished draining and closed all handles.
+            // Checkpoint WAL on the sole writer FIFO queue after all previously
+            // admitted writes have finished, then drain and close the writer
+            // before dropping the exclusive `.lock` sidecar so a new RW pod or
+            // slot can take over immediately.
+            if let Err(err) = db.checkpoint(CheckpointMode::Truncate).await {
+                tracing::warn!(
+                    %err,
+                    path = %self.path.display(),
+                    "SQLite WAL truncate checkpoint during read-only transition returned error"
+                );
+            }
+            let shutdown_result = managed.shutdown().await.map_err(|err| {
+                jdx_err::err!("drain SQLite sole-writer for read-only mode: {err:#}")
+            });
             drop(_process_lock);
-            result?;
+            shutdown_result?;
+        }
+        Ok(())
+    }
+
+    async fn shutdown(&self) -> jdx_err::Result<()> {
+        self.read_only.store(true, Ordering::Release);
+        *self
+            .writer
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+        let previous = std::mem::replace(&mut *self.lifecycle.lock().await, SqliteMode::Closed);
+        match previous {
+            SqliteMode::ReadWrite {
+                managed,
+                _process_lock,
+                ..
+            } => {
+                let result = managed
+                    .shutdown()
+                    .await
+                    .map_err(|err| jdx_err::err!("shutdown SQLite sole-writer: {err:#}"));
+                // Explicitly drop the process lock only after the sole-writer and
+                // read pools have finished draining and closed all handles.
+                drop(_process_lock);
+                result?;
+            }
+            SqliteMode::ReadOnly { readers } => {
+                readers.close().await;
+            }
+            SqliteMode::Closed => {}
         }
         Ok(())
     }
@@ -1221,7 +1430,7 @@ mod tests {
     use super::*;
     use crate::auth::Authorizer;
     use crate::model::Algorithm;
-    use crate::server::{AppState, router};
+    use crate::server::{AdminStatus, AppState, admin_router, router};
     use crate::storage::FilesystemStore;
 
     fn sqlite_url(path: &Path) -> String {
@@ -1843,6 +2052,7 @@ mod tests {
                 busy_timeout: Duration::from_secs(5),
                 queue_wait_timeout: Duration::from_secs(15),
                 synchronous: SqliteSynchronousMode::Normal,
+                read_only: false,
             },
         )
         .await;
@@ -2316,5 +2526,549 @@ mod tests {
         }
 
         metadata.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_only_startup_serves_reads_coexists_with_writer_and_rejects_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ro-startup.sqlite3");
+        let url = sqlite_url(&db_path);
+
+        // Opening a non-existent DB in read-only mode fails explicitly.
+        let missing_err = SqliteMetadata::connect(
+            &url,
+            4,
+            SqliteOptions {
+                read_only: true,
+                ..SqliteOptions::default()
+            },
+            Arc::new(Metrics::new()),
+        )
+        .await
+        .err()
+        .expect("read-only open of missing database must fail");
+        assert!(
+            missing_err.to_string().contains("does not exist"),
+            "unexpected error: {missing_err}"
+        );
+
+        // Initialize and populate DB with a RW writer.
+        let (writer, _, _) =
+            open_test_store(dir.path(), "ro-startup.sqlite3", SqliteOptions::default()).await;
+        let ns = "test/ro";
+        let blob1 = unique_digest(1, 32);
+        let action1 = unique_digest(10, 64);
+        let result1 = action_result(&action1, Some(&blob1), None);
+        writer
+            .register_blob(ns, &blob1, PutOutcome::Created)
+            .await
+            .unwrap();
+        assert_eq!(
+            writer.commit(ns, &action1, &result1).await.unwrap(),
+            CommitOutcome::Created
+        );
+
+        // A read-only instance opens the same DB concurrently without `.lock` contention.
+        let reader = SqliteMetadata::connect(
+            &url,
+            4,
+            SqliteOptions {
+                read_only: true,
+                ..SqliteOptions::default()
+            },
+            Arc::new(Metrics::new()),
+        )
+        .await
+        .expect("read-only instance must coexist with active writer");
+        assert!(reader.is_read_only());
+        assert!(reader.blob_visible(ns, &blob1).await.unwrap());
+        assert_eq!(
+            reader
+                .visible_blobs(ns, std::slice::from_ref(&blob1))
+                .await
+                .unwrap(),
+            vec![blob1.clone()]
+        );
+        assert_eq!(
+            reader.get(ns, &action1).await.unwrap(),
+            Some(result1.clone())
+        );
+        assert_eq!(
+            reader
+                .get_batch(ns, std::slice::from_ref(&action1))
+                .await
+                .unwrap(),
+            vec![result1]
+        );
+        assert_eq!(
+            reader
+                .held_actions(ns, std::slice::from_ref(&action1))
+                .await
+                .unwrap(),
+            vec![action1.clone()]
+        );
+        assert!(reader.pool_stats().is_some());
+        assert!(reader.storage_stats().is_some());
+
+        // All write operations are rejected cleanly with MetadataReadOnlyError;
+        // touch_blobs is a quiet no-op.
+        let blob2 = unique_digest(2, 16);
+        assert!(
+            reader
+                .register_blob(ns, &blob2, PutOutcome::Created)
+                .await
+                .unwrap_err()
+                .downcast_ref::<MetadataReadOnlyError>()
+                .is_some()
+        );
+        assert!(
+            reader
+                .forget_blob(ns, &blob1)
+                .await
+                .unwrap_err()
+                .downcast_ref::<MetadataReadOnlyError>()
+                .is_some()
+        );
+        assert!(
+            reader
+                .commit(
+                    ns,
+                    &unique_digest(11, 64),
+                    &action_result(&unique_digest(11, 64), None, None),
+                )
+                .await
+                .unwrap_err()
+                .downcast_ref::<MetadataReadOnlyError>()
+                .is_some()
+        );
+        assert!(
+            reader
+                .sweep(30)
+                .await
+                .unwrap_err()
+                .downcast_ref::<MetadataReadOnlyError>()
+                .is_some()
+        );
+        assert!(
+            reader
+                .sweep_online(30, 100, CancellationToken::new())
+                .await
+                .unwrap_err()
+                .downcast_ref::<MetadataReadOnlyError>()
+                .is_some()
+        );
+        reader.touch_blobs(ns, &[blob1]).await.unwrap();
+
+        // New commits on the RW instance become visible to the read-only instance via WAL.
+        writer
+            .register_blob(ns, &blob2, PutOutcome::Created)
+            .await
+            .unwrap();
+        assert!(reader.blob_visible(ns, &blob2).await.unwrap());
+
+        reader.shutdown().await.unwrap();
+        writer.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn enter_read_only_drains_writes_releases_lock_and_allows_live_writer_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store_a, _, _) =
+            open_test_store(dir.path(), "handoff.sqlite3", SqliteOptions::default()).await;
+        let store_a = Arc::new(store_a);
+        let ns = "test/handoff";
+
+        // Hold the sole writer while queueing 4 writes, then initiate enter_read_only():
+        // all admitted writes must drain cleanly before the lock is released.
+        let (tx_started_tx, tx_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let hold_db = store_a.database();
+        let holder = tokio::spawn(async move {
+            let _ = hold_db
+                .write::<(), SqliteWriteError, _>(move |_conn, _now| {
+                    Box::pin(async move {
+                        let _ = tx_started_tx.send(());
+                        let _ = release_rx.await;
+                        Ok(())
+                    })
+                })
+                .await;
+        });
+        tx_started_rx.await.unwrap();
+
+        let mut queued = Vec::new();
+        for i in 0..4_usize {
+            let s = store_a.clone();
+            let d = unique_digest(i, 64);
+            queued.push(tokio::spawn(async move {
+                s.register_blob(ns, &d, PutOutcome::Created).await.unwrap();
+                d
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let handoff_store = store_a.clone();
+        let handoff_task = tokio::spawn(async move { handoff_store.enter_read_only().await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = release_tx.send(());
+        holder.await.unwrap();
+
+        let mut drained = Vec::new();
+        for task in queued {
+            drained.push(task.await.unwrap());
+        }
+        handoff_task.await.unwrap().unwrap();
+        assert!(store_a.is_read_only());
+
+        // Idempotent second call succeeds immediately.
+        store_a.enter_read_only().await.unwrap();
+
+        // Subsequent writes to store_a are rejected with MetadataReadOnlyError.
+        let rejected = store_a
+            .register_blob(ns, &unique_digest(99, 16), PutOutcome::Created)
+            .await
+            .unwrap_err();
+        assert!(rejected.downcast_ref::<MetadataReadOnlyError>().is_some());
+
+        // All drained writes remain readable from store_a.
+        assert_eq!(store_a.visible_blobs(ns, &drained).await.unwrap().len(), 4);
+
+        // Because store_a released `.lock`, a new RW store_b can immediately
+        // take ownership of the exact same SQLite file while store_a stays live!
+        let (store_b, _, _) =
+            open_test_store(dir.path(), "handoff.sqlite3", SqliteOptions::default()).await;
+        assert!(!store_b.is_read_only());
+        assert_eq!(store_b.visible_blobs(ns, &drained).await.unwrap().len(), 4);
+
+        let after_cutover = unique_digest(100, 48);
+        store_b
+            .register_blob(ns, &after_cutover, PutOutcome::Created)
+            .await
+            .unwrap();
+        // Both store_a (serving read-only) and store_b (new writer) see the new row.
+        assert!(store_a.blob_visible(ns, &after_cutover).await.unwrap());
+        assert!(store_b.blob_visible(ns, &after_cutover).await.unwrap());
+
+        store_a.shutdown().await.unwrap();
+        store_b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_admin_read_only_cutover_rejects_writes_before_storage_and_hands_off_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("http-cutover.sqlite3");
+        let blob_dir = dir.path().join("blobs");
+        let metrics_a = Arc::new(Metrics::new());
+        let metadata_a = Arc::new(
+            SqliteMetadata::connect(
+                &sqlite_url(&db_path),
+                8,
+                SqliteOptions::default(),
+                metrics_a.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let blobs_a: Arc<dyn crate::storage::BlobStore> =
+            Arc::new(FilesystemStore::new(&blob_dir).await.unwrap());
+        let state_a = AppState::with_metrics(
+            blobs_a.clone(),
+            metadata_a.clone(),
+            Authorizer::new(None, None, true, None).await.unwrap(),
+            1024 * 1024,
+            4,
+            0,
+            metrics_a.clone(),
+        );
+        let app_a = router(state_a.clone());
+        let admin_a = admin_router(state_a.clone());
+
+        // Initial admin status reports read-write.
+        let status_resp = admin_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let initial_status: AdminStatus =
+            serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            initial_status,
+            AdminStatus {
+                mode: "read-write".into(),
+                read_only: false,
+                writer_released: false,
+            }
+        );
+
+        // Seed one blob while RW.
+        let seed_payload = b"warm-hit-before-cutover";
+        let seed_hash = blake3::hash(seed_payload).to_hex().to_string();
+        let seed_size = seed_payload.len() as u64;
+        let seed_uri = format!("/v1/blobs/blake3/{seed_hash}/{seed_size}");
+        let put_seed = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(&seed_uri)
+                    .header("mbx-cache-protocol", "1")
+                    .header("mbx-cache-namespace", "test/cutover")
+                    .header("if-none-match", "*")
+                    .body(Body::from(seed_payload.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_seed.status(), StatusCode::CREATED);
+
+        // Trigger read-only mode via POST /read-only (and verify POST /drain is idempotent).
+        for path in ["/read-only", "/drain"] {
+            let resp = admin_a
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let status: AdminStatus =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(
+                status,
+                AdminStatus {
+                    mode: "read-only".into(),
+                    read_only: true,
+                    writer_released: true,
+                }
+            );
+        }
+
+        // Warm blob GET still succeeds with 200 OK.
+        let get_seed = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(&seed_uri)
+                    .header("mbx-cache-protocol", "1")
+                    .header("mbx-cache-namespace", "test/cutover")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_seed.status(), StatusCode::OK);
+        assert_eq!(
+            get_seed
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .as_ref(),
+            seed_payload
+        );
+
+        // All 4 write routes reject with 503 + Retry-After before touching object storage.
+        let new_payload = b"must-not-orphan-in-storage";
+        let new_hash = blake3::hash(new_payload).to_hex().to_string();
+        let new_size = new_payload.len() as u64;
+        let new_digest = Digest {
+            algorithm: "blake3".into(),
+            hash: new_hash.clone(),
+            size: new_size,
+        };
+        let put_rejected = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v1/blobs/blake3/{new_hash}/{new_size}"))
+                    .header("mbx-cache-protocol", "1")
+                    .header("mbx-cache-namespace", "test/cutover")
+                    .header("if-none-match", "*")
+                    .body(Body::from(new_payload.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(put_rejected.headers().get("retry-after").unwrap(), "1");
+        assert!(
+            !blobs_a.contains(&new_digest).await.unwrap(),
+            "read-only PUT must fail before writing orphaned blobs to storage"
+        );
+
+        let pack_rejected = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/blobs:pack-upload")
+                    .header("mbx-cache-protocol", "1")
+                    .header("mbx-cache-namespace", "test/cutover")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pack_rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let action_digest = unique_digest(50, 64);
+        let action_json = serde_json::to_vec(&action_result(&action_digest, None, None)).unwrap();
+        let action_rejected = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/v1/action-results/blake3/{}/{}",
+                        action_digest.hash, action_digest.size
+                    ))
+                    .header("mbx-cache-protocol", "1")
+                    .header("mbx-cache-namespace", "test/cutover")
+                    .header("content-type", "application/json")
+                    .header("if-none-match", "*")
+                    .body(Body::from(action_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(action_rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let manifest_digest = unique_digest(51, 64);
+        let manifest_rejected = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!(
+                        "/v1/action-manifests/blake3/{}/{}",
+                        manifest_digest.hash, manifest_digest.size
+                    ))
+                    .header("mbx-cache-protocol", "1")
+                    .header("mbx-cache-namespace", "test/cutover")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manifest_rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Metrics reflect read-only state and all 4 rejected writes.
+        let metrics_resp = app_a
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let metrics_text = String::from_utf8(
+            metrics_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            metrics_text.contains("mbx_cache_read_only 1"),
+            "missing mbx_cache_read_only 1:\n{metrics_text}"
+        );
+        assert!(
+            metrics_text.contains("mbx_cache_read_only_rejected_writes_total 4"),
+            "missing mbx_cache_read_only_rejected_writes_total 4:\n{metrics_text}"
+        );
+
+        // Server B starts RW on the exact same SQLite file & blob dir while Server A
+        // stays alive serving reads.
+        let metrics_b = Arc::new(Metrics::new());
+        let metadata_b = Arc::new(
+            SqliteMetadata::connect(
+                &sqlite_url(&db_path),
+                8,
+                SqliteOptions::default(),
+                metrics_b.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let blobs_b: Arc<dyn crate::storage::BlobStore> =
+            Arc::new(FilesystemStore::new(&blob_dir).await.unwrap());
+        let state_b = AppState::with_metrics(
+            blobs_b,
+            metadata_b.clone(),
+            Authorizer::new(None, None, true, None).await.unwrap(),
+            1024 * 1024,
+            4,
+            0,
+            metrics_b,
+        );
+        let app_b = router(state_b);
+
+        // Upload new blob to Server B (RW) and immediately read it back via BOTH Server B and Server A (RO).
+        let put_b = app_b
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v1/blobs/blake3/{new_hash}/{new_size}"))
+                    .header("mbx-cache-protocol", "1")
+                    .header("mbx-cache-namespace", "test/cutover")
+                    .header("if-none-match", "*")
+                    .body(Body::from(new_payload.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_b.status(), StatusCode::CREATED);
+
+        for app in [app_a, app_b] {
+            let get_new = app
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/v1/blobs/blake3/{new_hash}/{new_size}"))
+                        .header("mbx-cache-protocol", "1")
+                        .header("mbx-cache-namespace", "test/cutover")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(get_new.status(), StatusCode::OK);
+            assert_eq!(
+                get_new
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .as_ref(),
+                new_payload
+            );
+        }
+
+        metadata_a.shutdown().await.unwrap();
+        metadata_b.shutdown().await.unwrap();
     }
 }

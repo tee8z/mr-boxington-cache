@@ -61,6 +61,12 @@ spec:
             {{- with .Values.config.maintenanceBatchSize }}
             - {name: MBX_CACHE_MAINTENANCE_BATCH_SIZE, value: {{ . | quote }}}
             {{- end }}
+            {{- if .Values.config.readOnly }}
+            - {name: MBX_CACHE_READ_ONLY, value: "true"}
+            {{- end }}
+            {{- with .Values.config.adminListen }}
+            - {name: MBX_CACHE_ADMIN_LISTEN, value: {{ . | quote }}}
+            {{- end }}
             {{- if eq .Values.config.storage "azure" }}
             - {name: MBX_CACHE_AZURE_ACCOUNT, value: {{ required "config.azureAccount is required for Azure storage" .Values.config.azureAccount | quote }}}
             - {name: MBX_CACHE_AZURE_CONTAINER, value: {{ required "config.azureContainer is required for Azure storage" .Values.config.azureContainer | quote }}}
@@ -97,6 +103,16 @@ spec:
           envFrom: {{- toYaml . | nindent 12 }}
           {{- end }}
           {{- $scheme := ternary "HTTPS" "HTTP" (not (empty .Values.tls.secretName)) }}
+          {{- if .Values.config.preStopReadOnly }}
+          {{- $adminAddr := required "config.adminListen is required when config.preStopReadOnly is true" .Values.config.adminListen }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /usr/local/bin/mbx-cache
+                  - --trigger-read-only-url
+                  - {{ printf "http://%s/read-only" $adminAddr | quote }}
+          {{- end }}
           readinessProbe: {httpGet: {path: /v1/status, port: http, scheme: {{ $scheme }}}, initialDelaySeconds: 2}
           livenessProbe: {httpGet: {path: /v1/status, port: http, scheme: {{ $scheme }}}, initialDelaySeconds: 5}
           resources: {{ toYaml .Values.resources | nindent 12 }}

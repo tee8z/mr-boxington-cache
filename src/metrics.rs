@@ -71,6 +71,8 @@ pub struct Metrics {
     maintenance_runs: Family<OutcomeLabels, Counter>,
     maintenance_duration: HistogramFamily,
     maintenance_deleted_records: Family<TableLabels, Counter>,
+    read_only: Gauge,
+    read_only_rejected_writes: Counter,
 }
 
 impl Metrics {
@@ -291,6 +293,18 @@ impl Metrics {
             "Metadata records deleted by scheduled online cleanup",
             maintenance_deleted_records.clone(),
         );
+        let read_only = Gauge::default();
+        registry.register(
+            "read_only",
+            "Whether the cache server is currently in read-only mode (1 = read-only, 0 = read-write)",
+            read_only.clone(),
+        );
+        let read_only_rejected_writes = Counter::default();
+        registry.register(
+            "read_only_rejected_writes",
+            "Write requests rejected with HTTP 503 because the server is in read-only mode",
+            read_only_rejected_writes.clone(),
+        );
 
         Self {
             registry,
@@ -328,6 +342,8 @@ impl Metrics {
             maintenance_runs,
             maintenance_duration,
             maintenance_deleted_records,
+            read_only,
+            read_only_rejected_writes,
         }
     }
 
@@ -335,6 +351,14 @@ impl Metrics {
         let mut buffer = String::new();
         encode(&mut buffer, &self.registry)?;
         Ok(buffer)
+    }
+
+    pub fn set_read_only(&self, read_only: bool) {
+        self.read_only.set(i64::from(read_only));
+    }
+
+    pub fn inc_read_only_rejected_write(&self) {
+        self.read_only_rejected_writes.inc();
     }
 
     pub fn set_database_pool(&self, stats: PoolStats) {

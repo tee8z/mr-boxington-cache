@@ -51,6 +51,22 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
+    if let Some(url) = &config.trigger_read_only_url {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()?;
+        let response = client.post(url).send().await?;
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        jdx_err::ensure!(
+            status.is_success(),
+            "trigger read-only {url} returned HTTP {status}: {body}"
+        );
+        if !body.is_empty() {
+            println!("{body}");
+        }
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -58,6 +74,17 @@ async fn run() -> Result<()> {
         )
         .json()
         .init();
+
+    jdx_err::ensure!(
+        !(config.read_only && config.sweep_metadata_older_than_days.is_some()),
+        "--read-only cannot be combined with --sweep-metadata-older-than-days"
+    );
+    if let Some(admin_addr) = config.admin_listen {
+        jdx_err::ensure!(
+            admin_addr.ip().is_loopback(),
+            "--admin-listen must bind a loopback address (for example 127.0.0.1:8081), got {admin_addr}"
+        );
+    }
 
     let metrics = Arc::new(Metrics::new());
     let metadata = metadata::from_config(&config, metrics.clone()).await?;
@@ -97,19 +124,57 @@ async fn run() -> Result<()> {
         config.pack_store_concurrency as usize,
         config.max_spool_bytes,
         metrics.clone(),
-    );
+    )
+    .with_read_only(config.read_only);
 
-    let maintenance_cancel = CancellationToken::new();
-    let maintenance_task = (config.maintenance_interval_seconds > 0).then(|| {
-        tokio::spawn(run_maintenance_loop(
+    if config.maintenance_interval_seconds > 0 && !config.read_only {
+        let maintenance_cancel = CancellationToken::new();
+        let maintenance_task = tokio::spawn(run_maintenance_loop(
             metadata.clone(),
             metrics.clone(),
             Duration::from_secs(config.maintenance_interval_seconds),
             config.maintenance_retention_days,
             config.maintenance_batch_size as usize,
             maintenance_cancel.clone(),
-        ))
+        ));
+        state
+            .attach_maintenance(maintenance_cancel, maintenance_task)
+            .await;
+    }
+
+    let shutdown_token = CancellationToken::new();
+    tokio::spawn({
+        let shutdown_token = shutdown_token.clone();
+        async move {
+            shutdown_signal().await;
+            shutdown_token.cancel();
+        }
     });
+
+    #[cfg(unix)]
+    let usr1_task = tokio::spawn(watch_read_only_signal(
+        state.clone(),
+        shutdown_token.clone(),
+    ));
+
+    let admin_task = if let Some(admin_addr) = config.admin_listen {
+        let admin_listener = TcpListener::bind(admin_addr)
+            .await
+            .with_context(|| format!("bind loopback admin listener on {admin_addr}"))?;
+        let admin_app = server::admin_router(state.clone());
+        let admin_shutdown = shutdown_token.clone();
+        info!(address = %admin_addr, "mbx-cache admin listener ready");
+        Some(tokio::spawn(async move {
+            if let Err(error) = axum::serve(admin_listener, admin_app)
+                .with_graceful_shutdown(async move { admin_shutdown.cancelled().await })
+                .await
+            {
+                warn!(%error, "mbx-cache admin listener stopped with error");
+            }
+        }))
+    } else {
+        None
+    };
 
     let app = server::router(state.clone());
     let serve_result = if let (Some(cert), Some(key)) = (&config.tls_cert, &config.tls_key) {
@@ -119,12 +184,17 @@ async fn run() -> Result<()> {
         let handle = axum_server::Handle::new();
         tokio::spawn({
             let handle = handle.clone();
+            let shutdown_token = shutdown_token.clone();
             async move {
-                shutdown_signal().await;
+                shutdown_token.cancelled().await;
                 handle.graceful_shutdown(None);
             }
         });
-        info!(address = %config.listen, "mbx-cache listening with TLS");
+        info!(
+            address = %config.listen,
+            read_only = config.read_only,
+            "mbx-cache listening with TLS"
+        );
         axum_server::bind_rustls(config.listen, tls)
             .handle(handle)
             .serve(app.into_make_service())
@@ -132,19 +202,28 @@ async fn run() -> Result<()> {
             .map_err(jdx_err::Error::from)
     } else {
         let listener = TcpListener::bind(config.listen).await?;
-        info!(address = %config.listen, "mbx-cache listening");
+        info!(
+            address = %config.listen,
+            read_only = config.read_only,
+            "mbx-cache listening"
+        );
+        let main_shutdown = shutdown_token.clone();
         axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
+            .with_graceful_shutdown(async move { main_shutdown.cancelled().await })
             .await
             .map_err(jdx_err::Error::from)
     };
 
-    // Stop scheduled maintenance before flushing pending accesses and draining
-    // the sole-writer queue so no new maintenance writes race shutdown.
-    maintenance_cancel.cancel();
-    if let Some(task) = maintenance_task {
+    shutdown_token.cancel();
+    if let Some(task) = admin_task {
         let _ = task.await;
     }
+    #[cfg(unix)]
+    let _ = usr1_task.await;
+
+    // Stop scheduled maintenance before flushing pending accesses and draining
+    // the sole-writer queue so no new maintenance writes race shutdown.
+    state.stop_maintenance().await;
     state.flush_access().await;
     let shutdown_result = metadata.shutdown().await;
     serve_result?;
@@ -213,6 +292,26 @@ fn tls_config(cert: &Path, key: &Path) -> Result<RustlsConfig> {
         )?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(RustlsConfig::from_config(Arc::new(config)))
+}
+
+#[cfg(unix)]
+async fn watch_read_only_signal(state: server::AppState, shutdown: CancellationToken) {
+    let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+        .expect("install SIGUSR1 handler");
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            received = usr1.recv() => {
+                if received.is_none() {
+                    return;
+                }
+                info!("received SIGUSR1; transitioning mbx-cache into read-only mode");
+                if let Err(error) = state.enter_read_only().await {
+                    warn!(%error, "failed to transition mbx-cache into read-only mode on SIGUSR1");
+                }
+            }
+        }
+    }
 }
 
 async fn shutdown_signal() {
